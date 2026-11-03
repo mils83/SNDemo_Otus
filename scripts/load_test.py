@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-Нагрузочный тест /user/search (ДЗ «Производительность индексов»).
+Нагрузочный тест чтения (ДЗ «Производительность индексов», ДЗ №9 «Репликация»).
 
 Генератор имитирует реальный поиск: пары префиксов (имя, фамилия) разной
 селективности выбираются случайно из реалистичного пула.
+
+С ДЗ №9 нагрузка смешанная: с вероятностью --mix посылается GET /user/get/{id}
+(404 для отсутствующего id — успешный отклик чтения), иначе /user/search.
 
 Пример запуска:
     python scripts/load_test.py --concurrency 100 --duration 15 --tag before
@@ -59,41 +62,49 @@ def ensure_user(client: httpx.Client) -> str:
 
 
 async def worker(client: httpx.AsyncClient, token: str,
-                 stop_at: float, collect: list):
-    """Воркер: шлёт поисковые запросы, пока не истечёт время замера."""
+                 stop_at: float, collect: list, mix: float):
+    """Воркер: шлёт смесь get/search, пока не истечёт время замера."""
     rnd = random.Random()
     headers = {"Authorization": f"Bearer {token}"}
     while time.perf_counter() < stop_at:
-        fp, lp = rnd.choice(PREFIX_POOL)
+        if rnd.random() < mix:
+            # Чтение случайного id: отсутствующий (404) — нормальный исход чтения.
+            url, params = f"{BASE_URL}/user/get/{rnd.randrange(1, 1_000_000)}", None
+        else:
+            fp, lp = rnd.choice(PREFIX_POOL)
+            url, params = f"{BASE_URL}/user/search", {
+                "first_name": fp, "last_name": lp, "limit": LIMIT}
         t0 = time.perf_counter()
         try:
-            r = await client.get(
-                f"{BASE_URL}/user/search",
-                params={"first_prefix": fp, "last_prefix": lp, "limit": LIMIT},
-                headers=headers,
-            )
+            r = await client.get(url, params=params, headers=headers)
             latency = (time.perf_counter() - t0) * 1000
-            ok = (r.status_code == 200)
+            if params is None:
+                # get: 404 (id нет в БД) — успешный отклик, реальные ошибки — 5xx и т.п.
+                ok = r.status_code in (200, 404)
+            else:
+                ok = (r.status_code == 200)
             if not ok:
-                print(f"  ! HTTP {r.status_code}: {r.text[:120]}")
+                print(f"  ! HTTP {r.status_code} {url}: {r.text[:120]}")
             collect.append((latency, ok))
         except Exception as e:
             latency = (time.perf_counter() - t0) * 1000
             collect.append((latency, False))
-            print(f"  ! {type(e).__name__}: {e}")
+            print(f"  ! {url}: {type(e).__name__}: {e}")
 
 
-async def run(concurrency: int, duration: float, warmup: float, token: str):
+async def run(concurrency: int, duration: float, warmup: float, token: str,
+              mix: float):
     limits = httpx.Limits(max_connections=concurrency + 10,
                           max_keepalive_connections=concurrency + 10)
     async with httpx.AsyncClient(timeout=httpx.Timeout(30.0), limits=limits) as client:
         collect = []
-        await asyncio.gather(*[worker(client, token, time.perf_counter() + warmup, collect)
+        await asyncio.gather(*[worker(client, token, time.perf_counter() + warmup,
+                                      collect, mix)
                                for _ in range(concurrency)])
         collect.clear()  # warmup не учитываем
         start = time.perf_counter()
         stop_at = start + duration
-        await asyncio.gather(*[worker(client, token, stop_at, collect)
+        await asyncio.gather(*[worker(client, token, stop_at, collect, mix)
                                for _ in range(concurrency)])
         elapsed = time.perf_counter() - start
     return elapsed, collect
@@ -131,6 +142,8 @@ async def main():
     ap.add_argument("--warmup", type=float, default=5.0)
     ap.add_argument("--tag", default="run")
     ap.add_argument("--phase", default="before", choices=["before", "after"])
+    ap.add_argument("--mix", type=float, default=0.3,
+                    help="доля запросов GET /user/get/{id} в смеси (0..1)")
     ap.add_argument("--all", action="store_true",
                     help="прогоны по всем уровням параллелизма 1/10/100/1000")
     ap.add_argument("--out", default=os.path.join(
@@ -143,7 +156,8 @@ async def main():
         print(f"=== concurrency={level}, phase={args.phase} ===")
         with httpx.Client(timeout=30.0) as c:
             token = ensure_user(c)
-        elapsed, collect = await run(level, args.duration, args.warmup, token)
+        elapsed, collect = await run(level, args.duration, args.warmup, token,
+                                     args.mix)
         rows_all.append(summarize(args.tag, args.phase, level,
                                   args.duration, elapsed, collect))
         # пауза, чтобы искажения очередь не переносила на другой уровень
