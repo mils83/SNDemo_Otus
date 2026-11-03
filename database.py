@@ -1,4 +1,5 @@
 import psycopg2
+import psycopg2.extras
 import time
 from psycopg2.pool import ThreadedConnectionPool, PoolError
 import os
