@@ -36,3 +36,6 @@ packages/
 #Python
 venv/
 __pycache__/
+
+#Superpowers SDD runtime workspace
+.superpowers/
