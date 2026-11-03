@@ -118,10 +118,6 @@ def get_user(user_id: int, current_user: str = Depends(get_current_user)):
     
     return user
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
-
 
 @app.get("/user/search")
 def search_users(
@@ -158,3 +154,7 @@ def search_users(
             interests=r['interests'], city=r['city'],
         ) for r in rows
     ]
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)
