@@ -239,4 +239,176 @@ pg_stat_replication;`):
 
 ## 6. Эксперимент с потерей транзакций
 
-TODO (Task 7).
+Цель: убить мастер SIGKILL-ом под пишущей нагрузкой, вручную повысить самую
+продвинутую реплику, переподключить выживший слейв fresh-basebackup-ом от нового
+мастера и проверить, что ни одна транзакция, подтверждённая клиенту кворумом
+(HTTP 201), не потерялась. Инструменты: `scripts/write_load.py` (CSV попыток),
+`scripts/verify_loss.py` (сверка id по CSV с мастером),
+`scripts/promote_replica.ps1` (промоушен). Время ниже — локальное +03:00
+(в CSV клиента — UTC).
+
+### 6.1 Хронология
+
+| Время (+03) | Событие |
+|---|---|
+| 10:39:19 | Синхронизация репо на хост: `pwsh -File scripts/docker-remote.ps1 -Sync` |
+| 10:39:28 | Бекенд запущен (env `DB_HOST=192.168.1.152`, `REPLICA_URLS=192.168.1.152:5433,192.168.1.152:5434`); `GET /docs` → `200` |
+| 10:39:32.7 | Старт фонового клиента: `write_load.py --concurrency 20 --duration 60 --warmup 3 --out docs\reports\replication\write_fo.csv` (BASE_URL=http://127.0.0.1:8000) |
+| 10:39:47.7–10:39:48.1 | **Kill мастера** (T+15 c от старта клиента, см. 6.2) |
+| 10:41:06.5 | Клиент завершился сам: `confirmed = 1517`, `failed = 47`, длительность 88.1 с (17.8 rps) — дольше 60 с: подвисшие записи доезжали клиентским таймаутом 30 c |
+| 10:41:10 | `promote_replica.ps1`: LSN равные → ничья → промоушен `social_replica1` (см. 6.3): `pg_promote → t`, `pg_is_in_recovery = f` на первом опросе, `wal_keep_size = '1GB'` + `pg_reload_conf → t`; `PROMOTED=social_replica1`, `MASTER_PORT=5433` |
+| 10:41:15 | Переподключение слейва: `rm -sf db-replica-2` + `up -d db-replica-2` (оба compose-файла) — контейнер `social_replica2` пересоздан, fresh basebackup от нового мастера |
+| 10:41:27 | `social_replica2`: `pg_is_in_recovery = t`; `SELECT count(*), max(id) FROM write_test` → `3448|3448`; `pg_stat_wal_receiver.status` → `streaming`; `primary_conninfo` → `host=db-replica-1` |
+| 10:41:47 | Случайно поднятый при пересоздании слейва старый мастер остановлен обратно (`docker compose stop db-master`) — см. 6.5, отступление 1 |
+| 10:42:32 | Кворум восстановлен на новом мастере явно (см. 6.5, отступление 2): `pg_stat_replication` → `replica_b|streaming|sync` |
+| 10:42:38–10:42:43 | Старый бекенд убит (PID 53124), перезапущен с env `DB_PORT=5433`, `REPLICA_URLS=192.168.1.152:5434`; `GET /debug/db-pool-stats` → `200` `{"master":0,"replicas":0}` |
+| 10:42:47 | Финальный `verify_loss.py --dbport 5433`: `confirmed_in_csv = 1517`, `db_count = 3448`, `missing = 0`, `lost = 0` |
+
+Базовое состояние на момент старта эксперимента: кворум `FIRST 1` включён
+(`replica_a|streaming|sync`, `replica_b|streaming|potential`), `write_test` —
+1576 строк, `max(id) = 1576`.
+
+### 6.2 Kill мастера
+
+Через 15.0 c после старта клиента (10:39:47.7), во время фазы замера:
+
+```
+$ ssh mils@192.168.1.152 "docker compose -f /home/mils/ndemo9/docker-compose.replication.yml kill -s KILL db-master"
+ Container social_master Killing
+ Container social_master Killed
+```
+(выполнено 10:39:47.715 → 10:39:48.052).
+
+Последствия видны по CSV клиента: последний `201` — `2026-11-04T07:39:47.852+00:00`
+(ответ пришёл в окне kill: SIGKILL доезжал до контейнера в интервале
+.715–.052), первый отказ — `07:39:47.850+00:00`. Дальше все записи падали до
+конца фазы замера: последний отказ `07:40:34.193+00:00`. Разбор 47 отказов:
+`500` — 21 (бекенд сразу получил ошибку соединения с мёртвым мастером),
+`ReadTimeout` — 26 (записи, зависшие в коммите в момент kill, клиент отсыпался
+по таймауту 30 c). Бекенд после kill остался смотреть на мёртвый порт 5432 —
+в его логе серия `POST /perf/write HTTP/1.1" 500 Internal Server Error`.
+
+### 6.3 Промоушен (`scripts/promote_replica.ps1`)
+
+Скрипт (часть A) сравнивает `pg_last_wal_replay_lsn()` обеих реплик численно
+(`X/Y` → `X*2^32 + Y`, hex), при ничьей продвигает `social_replica1`, ждёт
+`pg_is_in_recovery() = f` (цикл 1 c, таймаут 30 c) и на новом мастере ставит
+`wal_keep_size = '1GB'` (`ALTER SYSTEM` + `pg_reload_conf`, SQL подаётся через
+stdin в `docker exec -i` — вложенные кавычки pwsh→ssh→bash непроверяемы).
+Вывод запуска от 10:41:10 дословно:
+
+```
+social_replica1: pg_last_wal_replay_lsn = 0/1A430A80
+social_replica2: pg_last_wal_replay_lsn = 0/1A430A80
+promotion target: social_replica1 (0/1A430A80 vs 0/1A430A80)
+pg_promote -> t
+[10:41:10] pg_is_in_recovery = f
+ALTER SYSTEM
+ pg_reload_conf
+----------------
+ t
+(1 row)
+
+PROMOTED=social_replica1
+MASTER_PORT=5433
+```
+
+LSN совпали (`0/1A430A80`) — сработал детерминированный тай-брейк:
+`social_replica1`. `pg_is_in_recovery() = f` пришло на первом же опросе цикла
+(промоушен завершился быстрее 1 c). Промоушенный узел **не пересоздавался** —
+никаких `up`/`restart` для него после kill; контейнер жил непрерывно
+(`Up 32 minutes` на фоне переподнятого слейва `Up 32 seconds`).
+
+### 6.4 Переподключение слейва и кворум
+
+`social_replica2` пересоздан с полным удалением (`rm -sf`) — PGDATA жил в слое
+контейнера, поэтому новый контейнер стартовал с пустой базой и забутстрапился
+`pg_basebackup` от нового мастера (`MASTER_HOST: db-replica-1` из
+`docker-compose.failover.yml`). Проверка через 12 c:
+
+```
+$ docker exec social_replica2 psql -U postgres -d social_network -Atc 'SELECT pg_is_in_recovery(); SELECT count(*), max(id) FROM write_test; SELECT status FROM pg_stat_wal_receiver;'
+t
+3448|3448
+streaming
+```
+
+`postgresql.auto.conf` пересозданного слейва: `primary_conninfo = 'host=db-replica-1
+user=replicator application_name=replica_b password=replicator'` и
+унаследованный от нового мастера (basebackup уже после `ALTER SYSTEM`)
+`wal_keep_size = '1GB'`.
+
+`pg_stat_replication` на новом мастере (`social_replica1`) после переподключения:
+
+```
+replica_b|streaming|async|00:00:00.012839|00:00:00.013125
+```
+
+Выживший слейв `streaming`, но `sync_state = async`. Повторное чтение позже —
+`replica_b|streaming|async||` (поля лагов то заполнены, то NULL — фиксируется
+как есть). Причина — отступление 2 из 6.5: настройки `ALTER SYSTEM` мастера не
+переносятся streaming-репликацией, и кворум на промоушенном узле не включался
+сам. После явного восстановления кворума (10:42:32):
+
+```
+ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (replica_a, replica_b)';
+SELECT pg_reload_conf();
+```
+```
+replica_b|streaming|sync||
+```
+
+Итоговое состояние кластера: мастер — `social_replica1:5433` (таймлайн после
+промоушена), синхронный слейв — `social_replica2:5434` (`replica_b`, `sync`),
+старый мастер `social_master:5432` остановлен (`Exited (0)`).
+
+### 6.5 Отступления от буквы протокола (все задокументированы)
+
+1. **Случайный подъём старого мастера.** `docker compose up -d db-replica-2`
+   за собой по `depends_on` поднял убитый `db-master` (10:41:15): контейнер
+   вышел из kill-а и стартовал как *независимый* primary на 5432 (таймлайн 1).
+   Зафиксировано его состояние до остановки (10:41:41): `Up 26 seconds`,
+   `pg_is_in_recovery() = f`, `write_test` → `3448|3448`, `pg_stat_replication`
+   → 0 строк (никто не реплицируется с него). Данных он не потерял и новых
+   записей не принял (клиент к тому моменту завершился, бекенд писал только
+   500/таймауты). Для устранения split-brain остановлен обратно:
+   `docker compose -f docker-compose.replication.yml stop db-master`
+   (10:41:47, `Exited (0)`). Промоушенный узел при этом не затрагивался.
+2. **Кворум не унаследовался — восстановлен явно.** Бриф ожидал, что
+   промоушенный узел наследует `synchronous_standby_names`. Факт: на
+   `social_replica1` `SHOW synchronous_standby_names` → пусто. Разбор: настройка
+   жила в `postgresql.auto.conf` **мастера** (`synchronous_standby_names =
+   'FIRST 1 (replica_a, replica_b)'`, `ALTER SYSTEM` из ДЗ №5), а `ALTER SYSTEM`
+   не переносится streaming-репликацией; basebackup реплик сделан до этого
+   `ALTER SYSTEM`, поэтому в их PGDATA настройки нет. На `postgresql.conf`
+   мастера параметр закомментирован. Конфигурационное решение (10:42:32):
+   `ALTER SYSTEM SET synchronous_standby_names = 'FIRST 1 (replica_a, replica_b)';
+   SELECT pg_reload_conf();` на новом мастере → слейв стал `sync` (выше).
+   До восстановления кворума (окно 10:41:10–10:42:32) запись на нового мастера
+   шла бы в асинхронном режиме — в это окно пишущей нагрузки не было
+   (клиент уже завершился в 10:41:06).
+
+### 6.6 Итог: verify_loss
+
+```
+$ python scripts/verify_loss.py --csv docs/reports/replication/write_fo.csv --dbport 5433
+confirmed_in_csv = 1517
+db_count = 3448
+missing = 0
+lost = 0
+```
+
+Критерий выполнен: `lost = 0` и `confirmed_in_csv = 1517 > 0`. Числа согласуются
+независимо: 1564 строки CSV = 1517 × `201` + 47 отказов; `db_count = 3448` =
+1576 (до эксперимента) + 355 (warmup-записи клиента, в CSV намеренно не
+попадают) + 1517 (подтверждённые); `max(id)` на новом мастере = `max(id)` в CSV
+= 3448, `count = max(id)` — в последовательности id нет дыр.
+
+Вывод: каждая транзакция, подтверждённая клиенту кворумом (HTTP 201), включая
+запись, подтверждённую на границе kill (`07:39:47.852+00:00`), присутствует на
+промоушенном узле — синхронный кворум подтвердил коммит до смерти мастера, и
+ручной промоушен самой продвинутой реплики его сохранил. «Потерянными» оказалась
+только не подтверждённая клиенту часть (47 не-201 попыток: 21 × `500` +
+26 × `ReadTimeout`) — это ожидаемое поведение, а не потеря подтверждённых
+транзакций. Протокол воспроизводится с нуля по секции
+«Эксперимент с потерями транзакций» в README.md.
