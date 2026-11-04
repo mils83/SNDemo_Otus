@@ -1,0 +1,4 @@
+services:
+  db-replica-2:
+    environment:
+      MASTER_HOST: db-replica-1
