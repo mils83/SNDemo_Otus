@@ -4,7 +4,7 @@ from pydantic import BaseModel
 from typing import Optional, Union
 from jose import jwt, JWTError
 import psycopg2.errors
-from database import get_db_connection, put_db_connection
+from database import get_db_connection, put_db_connection, _POOL_STATS
 from auth import get_password_hash, verify_password, create_access_token, SECRET_KEY, ALGORITHM
 
 
@@ -77,6 +77,41 @@ def register_user(user: UserCreate):
 
     return {"id": user_id, "message": "User created successfully"}
 
+class PerfWrite(BaseModel):
+    payload: str
+
+
+@app.post("/perf/write", status_code=status.HTTP_201_CREATED)
+def perf_write(body: PerfWrite):
+    """Тестовая запись на мастер (ДЗ №9 «Репликация», без auth).
+
+    Пишет в write_test, который через streaming-репликацию доезжает до реплик.
+    """
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        # Параметризованный запрос для защиты от SQL-инъекций
+        cursor.execute(
+            "INSERT INTO write_test (payload) VALUES (%s) RETURNING id",
+            (body.payload,)
+        )
+        write_id = cursor.fetchone()['id']
+        conn.commit()
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+
+    return {"id": write_id}
+
+
+@app.get("/debug/db-pool-stats")
+def db_pool_stats():
+    """Счётчики выданных соединений по пулам (master/replicas), без auth."""
+    # Копия, чтобы наружу не уходила ссылка на живой счётчик.
+    return dict(_POOL_STATS)
+
+
 @app.post("/login")
 def login(form_data: OAuth2PasswordRequestForm = Depends()):
     conn = get_db_connection()
@@ -100,7 +135,7 @@ def login(form_data: OAuth2PasswordRequestForm = Depends()):
 
 @app.get("/user/get/{user_id}", response_model=UserResponse)
 def get_user(user_id: int, current_user: str = Depends(get_current_user)):
-    conn = get_db_connection()
+    conn = get_db_connection("replica")
     cursor = conn.cursor()
     
     # Параметризованный запрос, не возвращаем пароль
@@ -132,7 +167,7 @@ def search_users(
     Параметризация (%s) — подстановочные знаки (%) добавляются на стороне
     приложения, сам пользовательский ввод в SQL не попадает.
     """
-    conn = get_db_connection()
+    conn = get_db_connection("replica")
     cursor = conn.cursor()
 
     query = """
