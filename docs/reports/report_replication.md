@@ -378,7 +378,7 @@ replica_b|streaming|sync||
    промоушенный узел наследует `synchronous_standby_names`. Факт: на
    `social_replica1` `SHOW synchronous_standby_names` → пусто. Разбор: настройка
    жила в `postgresql.auto.conf` **мастера** (`synchronous_standby_names =
-   'FIRST 1 (replica_a, replica_b)'`, `ALTER SYSTEM` из ДЗ №5), а `ALTER SYSTEM`
+   'FIRST 1 (replica_a, replica_b)'`, `ALTER SYSTEM` из раздела 5), а `ALTER SYSTEM`
    не переносится streaming-репликацией; basebackup реплик сделан до этого
    `ALTER SYSTEM`, поэтому в их PGDATA настройки нет. На `postgresql.conf`
    мастера параметр закомментирован. Конфигурационное решение (10:42:32):
@@ -412,3 +412,27 @@ lost = 0
 26 × `ReadTimeout`) — это ожидаемое поведение, а не потеря подтверждённых
 транзакций. Протокол воспроизводится с нуля по секции
 «Эксперимент с потерями транзакций» в README.md.
+
+## 7. Соответствие критериям ДЗ
+
+1. **«В отчёте корректно описано, как настроена репликация»** — раздел 1:
+   схема `docker-compose.replication.yml` (мастер `social_master` + 2
+   streaming-реплики, bootstrap `pg_basebackup -R`, `application_name`
+   `replica_a`/`replica_b`, `pg_hba` для роли `replicator`), контрольный факт
+   `pg_stat_replication` — обе реплики `streaming`. Кворумная модель
+   (`FIRST 1`, `sync_state = sync`/`potential`) — раздел 5.
+2. **«2 запроса переведено на чтение со слейва»** — раздел 2: `get_user`
+   (`/user/get/{id}`) и `search_users` (`/user/search`) берут соединение
+   ролью `replica` (`main.py`); пулы реплик с round-robin выдачей и
+   `TaggedConnection` — `database.py`.
+3. **«Нагрузочное тестирование показало, что нагрузка перешла на слейв»** —
+   таблица сравнения раздела 3.1 (CSV `readload_before.csv` /
+   `readload_after.csv`) и счётчики пулов раздела 4:
+   `{"master": 6, "replicas": 15731}` — 15737 выдач, из них 99.96 % из
+   реплика-пулов; мастер остался на записях.
+4. **«Проведён эксперимент по потере и непотере транзакций»** — раздел 6:
+   kill мастера под write-нагрузкой (6.2), ручной промоушен `social_replica1`
+   (6.3), хронология 6.1; подтверждено кворумом `confirmed = 1517`, не
+   подтверждено `failed = 47` (21 × `500` + 26 × `ReadTimeout`), потеряно
+   `lost = 0` (`verify_loss`, 6.6); кворум восстановлен на новом мастере явно
+   (6.5, отступление 2).

@@ -142,3 +142,112 @@
     2026-11-04: `confirmed_in_csv = 1517`, `db_count = 3448`, `missing = 0`,
     `lost = 0` — все подтверждённые кворумом транзакции пережили failover
     (подробности в `docs/reports/report_replication.md`, раздел 6).
+
+## ДЗ №9 «Репликация»: поднятие кластера и воспроизведение с нуля
+
+Схема кластера, роутинг запросов и все замеры описаны в отчёте
+[`docs/reports/report_replication.md`](docs/reports/report_replication.md).
+Кластер: мастер `social_master:5432`, streaming-реплики `social_replica1:5433`
+(`replica_a`) и `social_replica2:5434` (`replica_b`), compose-файл
+`docker-compose.replication.yml`.
+
+### Поднятие кластера
+
+В этой ДЗ Docker-демон — удалённый хост `192.168.1.152`: все docker-операции
+выполняются через обёртку `scripts/docker-remote.ps1` (по ssh, репо
+синхронизируется в `/home/mils/ndemo9`). При наличии локального Docker те же
+команды работают локально без обёртки — ниже оба варианта.
+
+**Вариант А — удалённый Docker-хост (как в этой ДЗ):**
+
+```powershell
+pwsh -File scripts/docker-remote.ps1 -Sync
+pwsh -File scripts/docker-remote.ps1 -Compose docker-compose.replication.yml -Command "up -d"
+```
+
+**Вариант Б — локальный Docker:**
+
+```bash
+docker compose -f docker-compose.replication.yml up -d
+```
+
+Готовность кластера: на мастере
+`SELECT application_name, state, sync_state FROM pg_stat_replication;` — обе
+реплики `streaming`; на репликах `SELECT pg_is_in_recovery();` → `t`.
+
+### Запуск бекенда
+
+- **Дефолтный одиночный режим** (базовый `docker-compose up -d`, один узел
+  `localhost:5432`) — без переменных окружения. `REPLICA_URLS` по умолчанию
+  смотрит на `localhost:5433,5434`; недоступные реплики пропускаются, и
+  запросы уходят в пул мастера:
+
+    ```bash
+    python main.py
+    ```
+
+- **Режим кластера** — мастер через `DB_HOST`/`DB_PORT`, чтение через
+  `REPLICA_URLS` (список `host:port` через запятую):
+
+    ```powershell
+    $env:DB_HOST='192.168.1.152'; $env:REPLICA_URLS='192.168.1.152:5433,192.168.1.152:5434'
+    venv\Scripts\python.exe main.py
+    ```
+
+### Последовательность воспроизведения «с нуля»
+
+1. **Базовая линия (before) — одиночный узел.** Поднять базовый
+   `docker-compose.yml` (контейнер `social_db`, порт 5432: локально — вариант
+   Б, на удалённом хосте — вариант А с `-Compose docker-compose.yml`),
+   сгенерировать данные и накатить индексы:
+
+    ```powershell
+    $env:DB_HOST='192.168.1.152'
+    venv\Scripts\python.exe scripts\generate_data.py
+    ssh mils@192.168.1.152 "cd /home/mils/ndemo9 && cat scripts/create_indexes.sql | docker exec -i social_db psql -U postgres -d social_network -Atf -"
+    ```
+
+2. **Бекенд одиночного режима** (только `DB_HOST`, без `REPLICA_URLS`) и
+   before-замер чтения (mix 0.3, окно 15 с, уровни 1/10/100/1000):
+
+    ```powershell
+    venv\Scripts\python.exe scripts\load_test.py --all --duration 15 --warmup 5 --mix 0.3 --phase before --tag repl --out docs\reports\replication\readload_before.csv
+    ```
+
+3. **Кластер** — «Поднятие кластера» выше (вариант А или Б).
+
+4. **Данные и индексы на мастер кластера** (на реплики доедут репликацией;
+   контроль: `SELECT count(*) FROM users` = `1000000` на всех трёх узлах):
+
+    ```powershell
+    $env:DB_HOST='192.168.1.152'
+    venv\Scripts\python.exe scripts\generate_data.py
+    ssh mils@192.168.1.152 "cd /home/mils/ndemo9 && cat scripts/create_indexes.sql | docker exec -i social_master psql -U postgres -d social_network -Atf -"
+    ```
+
+5. **Кворум `FIRST 1`** на мастере (на локальном Docker ssh-команды шагов
+   1, 4 и 5 заменяются локальным `cat ... | docker exec -i ...`):
+
+    ```powershell
+    ssh mils@192.168.1.152 "cd /home/mils/ndemo9 && cat replication/enable_quorum.sql | docker exec -i social_master psql -U postgres -d social_network -Atf -"
+    ```
+
+   Проверка: `sync_state` подтверждающей реплики — `sync`, второй —
+   `potential`.
+
+6. **Бекенд режима кластера** (см. «Запуск бекенда») и after-замер чтения —
+   та же команда с `--phase after` и `--out ...\readload_after.csv`:
+
+    ```powershell
+    venv\Scripts\python.exe scripts\load_test.py --all --duration 15 --warmup 5 --mix 0.3 --phase after --tag repl --out docs\reports\replication\readload_after.csv
+    ```
+
+7. **Эксперимент с потерями транзакций** (kill мастера под write-нагрузкой,
+   промоушен реплики, переподключение слейва, `verify_loss`) — полный протокол
+   из десяти шагов в разделе «Эксперимент с потерями транзакций» выше.
+
+Примечание (Minor из ревью): команда пере-подключения слейва
+`rm -sf db-replica-2` из протокола привязана к конкретному промоушену (выше
+повышалась `social_replica1`, выживал второй слейв `social_replica2`).
+Пере-подключай ВТОРОЙ слейв, НИКОГДА не промоушенный узел — его PGDATA в слое
+контейнера, пересоздание означает потерю всех данных нового мастера.
