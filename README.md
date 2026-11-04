@@ -175,6 +175,10 @@ docker compose -f docker-compose.replication.yml up -d
 `SELECT application_name, state, sync_state FROM pg_stat_replication;` — обе
 реплики `streaming`; на репликах `SELECT pg_is_in_recovery();` → `t`.
 
+Примечание: `POSTGRES_HOST_AUTH_METHOD: trust` в compose-файлах — осознанная
+лабораторная настройка ДЗ (для простоты репликации); в проде не использовать
+(SCRAM-PASSWORD + отдельный pg_hba).
+
 ### Запуск бекенда
 
 - **Дефолтный одиночный режим** (базовый `docker-compose up -d`, один узел

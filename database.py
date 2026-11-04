@@ -1,6 +1,7 @@
 import psycopg2
 import psycopg2.extras
 import itertools
+import threading
 import time
 from psycopg2.pool import ThreadedConnectionPool, PoolError
 import os
@@ -43,6 +44,7 @@ _pool: ThreadedConnectionPool | None = None
 _replica_pools: list[ThreadedConnectionPool] = []
 _replicas_initialized = False
 _replica_rr = None # itertools.cycle по индексам _replica_pools
+_replica_init_lock = threading.Lock() # защищает ленивую инициализацию пулов реплик
 
 # Счётчики ВЫДАННЫХ соединений по пулам (отдаются в GET /debug/db-pool-stats).
 _POOL_STATS = {"master": 0, "replicas": 0}
@@ -74,21 +76,27 @@ def _get_replica_pools() -> list:
     Недоступная реплика просто не попадает в роутинг — чтение уедет на мастера.
     """
     global _replicas_initialized, _replica_rr
-    if not _replicas_initialized:
-        _replicas_initialized = True
-        for host, port in REPLICA_URLS:
-            try:
-                _replica_pools.append(ThreadedConnectionPool(
-                    DB_POOL_MIN, DB_POOL_MAX,
-                    host=host, port=port, dbname=DB_NAME,
-                    user=DB_USER, password=DB_PASSWORD,
-                    cursor_factory=psycopg2.extras.RealDictCursor,
-                    connection_factory=TaggedConnection
-                ))
-            except psycopg2.Error:
-                pass # реплика недоступна — роутим мимо неё
-        if _replica_pools:
-            _replica_rr = itertools.cycle(range(len(_replica_pools)))
+    # Проверка-затем-инициализация целиком под замком: иначе конкурентный
+    # первый читатель мог бы увидеть частично заполненный _replica_pools
+    # с _replica_rr = None (next(None) -> 500). Флаг ставится ПОСЛЕ
+    # построения пулов: пока он не поднят, другие потоки либо ждут на
+    # замке, либо сами выполняют инициализацию.
+    with _replica_init_lock:
+        if not _replicas_initialized:
+            for host, port in REPLICA_URLS:
+                try:
+                    _replica_pools.append(ThreadedConnectionPool(
+                        DB_POOL_MIN, DB_POOL_MAX,
+                        host=host, port=port, dbname=DB_NAME,
+                        user=DB_USER, password=DB_PASSWORD,
+                        cursor_factory=psycopg2.extras.RealDictCursor,
+                        connection_factory=TaggedConnection
+                    ))
+                except psycopg2.Error:
+                    pass # реплика недоступна — роутим мимо неё
+            if _replica_pools:
+                _replica_rr = itertools.cycle(range(len(_replica_pools)))
+            _replicas_initialized = True
     return _replica_pools
 
 
@@ -99,6 +107,12 @@ def get_db_connection(role: str = "master", timeout: float = 30.0):
     fallback на мастер-пул (обратная совместимость: старые вызовы без роли
     продолжают получать мастер).
     """
+    # Опечатка в роли ("replicas") не должна молча уходить в мастер.
+    if role not in ("master", "replica"):
+        raise ValueError(
+            f"get_db_connection: неизвестная роль {role!r} — "
+            "ожидается 'master' или 'replica'"
+        )
     use_replica = False
     pools: list = []
     if role == "replica":

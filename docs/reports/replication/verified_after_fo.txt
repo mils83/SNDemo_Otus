@@ -1,0 +1,4 @@
+confirmed_in_csv = 1517
+db_count = 3448
+missing = 0
+lost = 0
