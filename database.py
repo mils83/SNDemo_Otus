@@ -1,5 +1,6 @@
 import psycopg2
 import psycopg2.extras
+import itertools
 import time
 from psycopg2.pool import ThreadedConnectionPool, PoolError
 import os
@@ -16,7 +17,42 @@ DB_PASSWORD = os.getenv("DB_PASSWORD", "postgres") # В проде поменя�
 DB_POOL_MIN = int(os.getenv("DB_POOL_MIN", "1"))
 DB_POOL_MAX = int(os.getenv("DB_POOL_MAX", "20"))
 
+# ДЗ №9 «Репликация»: REPLICA_URLS — запятая-разделённый список host:port
+# читающих реплик, роутинг запросов идёт на уровне бекенда:
+# запись -> мастер, чтение -> round-robin по репликам.
+def _parse_replica_urls(raw: str) -> tuple:
+    """'host:port,host:port' -> ((host, port), ...). Пустой/битый список -> ()."""
+    urls = []
+    for part in (raw or "").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        host, _, port = part.rpartition(":")
+        if not host or not port.isdigit():
+            continue
+        urls.append((host, int(port)))
+    return tuple(urls)
+
+
+REPLICA_URLS = _parse_replica_urls(os.getenv("REPLICA_URLS", "localhost:5433,localhost:5434"))
+
 _pool: ThreadedConnectionPool | None = None
+# Пулы реплик: по одному ThreadedConnectionPool на реплику (у пула psycopg2
+# единые kwargs, поэтому несколько хостов = несколько пулов). Ленивая
+# инициализация — создаём при первом чтении, а не при импорте модуля.
+_replica_pools: list[ThreadedConnectionPool] = []
+_replicas_initialized = False
+_replica_rr = None # itertools.cycle по индексам _replica_pools
+
+# Счётчики ВЫДАННЫХ соединений по пулам (отдаются в GET /debug/db-pool-stats).
+_POOL_STATS = {"master": 0, "replicas": 0}
+
+
+class TaggedConnection(psycopg2.extensions.connection):
+    """Подкласс psycopg2-соединения: у базового C-extension объекта нет
+    __dict__, поэтому служебные атрибуты (_pool_role, _owner_pool) можно
+    вешать только на экземпляры подкласса (connection_factory)."""
+    pass
 
 
 def _get_pool() -> ThreadedConnectionPool:
@@ -26,17 +62,63 @@ def _get_pool() -> ThreadedConnectionPool:
             DB_POOL_MIN, DB_POOL_MAX,
             host=DB_HOST, port=DB_PORT, dbname=DB_NAME,
             user=DB_USER, password=DB_PASSWORD,
-            cursor_factory=psycopg2.extras.RealDictCursor
+            cursor_factory=psycopg2.extras.RealDictCursor,
+            connection_factory=TaggedConnection
         )
     return _pool
 
 
-def get_db_connection(timeout: float = 30.0):
-    """Выдать соединение из пула, при исчерпании пула — дождаться освобождения."""
+def _get_replica_pools() -> list:
+    """Лениво создать пулы реплик (тот же стиль настроек, что у мастера).
+
+    Недоступная реплика просто не попадает в роутинг — чтение уедет на мастера.
+    """
+    global _replicas_initialized, _replica_rr
+    if not _replicas_initialized:
+        _replicas_initialized = True
+        for host, port in REPLICA_URLS:
+            try:
+                _replica_pools.append(ThreadedConnectionPool(
+                    DB_POOL_MIN, DB_POOL_MAX,
+                    host=host, port=port, dbname=DB_NAME,
+                    user=DB_USER, password=DB_PASSWORD,
+                    cursor_factory=psycopg2.extras.RealDictCursor,
+                    connection_factory=TaggedConnection
+                ))
+            except psycopg2.Error:
+                pass # реплика недоступна — роутим мимо неё
+        if _replica_pools:
+            _replica_rr = itertools.cycle(range(len(_replica_pools)))
+    return _replica_pools
+
+
+def get_db_connection(role: str = "master", timeout: float = 30.0):
+    """Выдать соединение из пула, при исчерпании пула — дождаться освобождения.
+
+    role="replica" — round-robin по репликам; если реплик нет/недоступны —
+    fallback на мастер-пул (обратная совместимость: старые вызовы без роли
+    продолжают получать мастер).
+    """
+    use_replica = False
+    pools: list = []
+    if role == "replica":
+        pools = _get_replica_pools()
+        use_replica = bool(pools)
+
     deadline = time.monotonic() + timeout
     while True:
         try:
-            return _get_pool().getconn()
+            if use_replica:
+                pool = pools[next(_replica_rr)]
+                conn = pool.getconn()
+            else:
+                pool = _get_pool()
+                conn = pool.getconn()
+            # Помечаем соединение, чтобы put_db_connection вернул его в свой пул.
+            conn._pool_role = "replica" if use_replica else "master"
+            conn._owner_pool = pool
+            _POOL_STATS["replicas" if use_replica else "master"] += 1
+            return conn
         except PoolError:
             if time.monotonic() > deadline:
                 raise
@@ -44,5 +126,11 @@ def get_db_connection(timeout: float = 30.0):
 
 
 def put_db_connection(conn):
-    """Вернуть соединение в пул. ВСЕГДА вызывать вместо conn.close()."""
-    _get_pool().putconn(conn)
+    """Вернуть соединение в пул-владелец. ВСЕГДА вызывать вместо conn.close()."""
+    owner = None
+    if getattr(conn, "_pool_role", "master") == "replica":
+        owner = getattr(conn, "_owner_pool", None)
+    if owner is not None:
+        owner.putconn(conn)
+    else:
+        _get_pool().putconn(conn)

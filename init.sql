@@ -27,3 +27,14 @@ CREATE TABLE IF NOT EXISTS users (
 -- CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_users_first_name_last_name_pattern
 --     ON users (first_name varchar_pattern_ops, last_name varchar_pattern_ops);
 -- ANALYZE users;
+
+-- ----------------------------------------------------------------------------
+-- ДЗ №9 «Репликация»: таблица для smoke-теста записи (/perf/write).
+-- Пишется только на мастер; через streaming-репликацию строка доезжает до
+-- реплик (проверка: SELECT count(*) FROM write_test на social_replica1).
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS write_test (
+    id BIGSERIAL PRIMARY KEY,
+    payload TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
