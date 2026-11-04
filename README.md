@@ -50,7 +50,7 @@
 (`replica_a`) и `social_replica2:5434` (`replica_b`), compose-файл
 `docker-compose.replication.yml`. Схема репликации, роутинг запросов, замеры
 чтения, кворум и эксперимент с потерями транзакций описаны в отчёте
-[`docs/reports/report_replication.md`](docs/reports/report_replication.md);
+[`docs/report_replication.md`](docs/report_replication.md);
 полный протокол воспроизведения — приложения A и B отчёта.
 
 ### Поднятие кластера
