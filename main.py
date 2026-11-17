@@ -1,6 +1,7 @@
-from fastapi import FastAPI, HTTPException, Depends, status
+from fastapi import FastAPI, HTTPException, Depends, Query, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel
+from datetime import date
 from typing import Optional, Union
 from jose import jwt, JWTError
 import psycopg2.errors
@@ -17,7 +18,7 @@ class UserCreate(BaseModel):
     password: str
     first_name: str
     last_name: str
-    birth_date: str # Формат: YYYY-MM-DD
+    birth_date: date # Формат: YYYY-MM-DD, битая дата -> 422 на валидации
     gender: str
     interests: Optional[str] = None
     city: Optional[str] = None
@@ -154,11 +155,11 @@ def get_user(user_id: int, current_user: str = Depends(get_current_user)):
     return user
 
 
-@app.get("/user/search")
+@app.get("/user/search", response_model=list[UserResponse])
 def search_users(
     first_name: str,
     last_name: str,
-    limit: int = 20,
+    limit: int = Query(20, ge=1, le=100),
     current_user: str = Depends(get_current_user),
 ):
     """Поиск анкет по префиксу имени И фамилии одновременно.

@@ -12,9 +12,6 @@ services:
     volumes:
       - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql
       - ./replication/master/master-init.sql:/docker-entrypoint-initdb.d/02-init.sql
-    # wal_keep_size — держим сегменты WAL хотя бы 1G: два одновременных
-    # pg_basebackup чекпойтят мастер, и второй стрим мог не успеть за
-    # удалением сегмента ("requested WAL segment ... has already been removed").
     command: postgres -c 'max_wal_size=2GB' -c 'wal_keep_size=1GB'
 
   db-replica-1:
