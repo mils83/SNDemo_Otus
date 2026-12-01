@@ -10,3 +10,36 @@ services:
       - "5432:5432"
     volumes:
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d social_network"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: social_redis
+    ports:
+      - "6379:6379"
+
+  app:
+    build: .
+    container_name: social_app
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: social_network
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "8000:8000"
+    volumes:
+      # Скрипты ДЗ живут рядом с кодом и запускаются внутри контейнера:
+      # docker compose exec app python scripts/<script>.py
+      - ./scripts:/app/scripts
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started

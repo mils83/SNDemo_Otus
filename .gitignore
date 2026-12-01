@@ -37,5 +37,8 @@ packages/
 venv/
 __pycache__/
 
+# Данные ДЗ «Лента» (posts.txt скачивается скриптом, в репозиторий не коммитится)
+scripts/data/
+
 #Superpowers SDD runtime workspace
 .superpowers/

@@ -1,0 +1,7 @@
+venv/
+.git/
+.superpowers/
+__pycache__/
+docs/
+scripts/data/
+replication/
