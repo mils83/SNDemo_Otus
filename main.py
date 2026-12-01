@@ -1,10 +1,11 @@
-from fastapi import FastAPI, HTTPException, Depends, status
+from fastapi import FastAPI, HTTPException, Depends, Query, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel
+from datetime import date
 from typing import Optional, Union
 from jose import jwt, JWTError
 import psycopg2.errors
-from database import get_db_connection
+from database import get_db_connection, put_db_connection, _POOL_STATS
 from auth import get_password_hash, verify_password, create_access_token, SECRET_KEY, ALGORITHM
 
 
@@ -17,7 +18,7 @@ class UserCreate(BaseModel):
     password: str
     first_name: str
     last_name: str
-    birth_date: str # Формат: YYYY-MM-DD
+    birth_date: date # Формат: YYYY-MM-DD, битая дата -> 422 на валидации
     gender: str
     interests: Optional[str] = None
     city: Optional[str] = None
@@ -73,9 +74,44 @@ def register_user(user: UserCreate):
         raise HTTPException(status_code=400, detail="Username already registered")
     finally:
         cursor.close()
-        conn.close()
+        put_db_connection(conn)
 
     return {"id": user_id, "message": "User created successfully"}
+
+class PerfWrite(BaseModel):
+    payload: str
+
+
+@app.post("/perf/write", status_code=status.HTTP_201_CREATED)
+def perf_write(body: PerfWrite):
+    """Тестовая запись на мастер (ДЗ №9 «Репликация», без auth).
+
+    Пишет в write_test, который через streaming-репликацию доезжает до реплик.
+    """
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    try:
+        # Параметризованный запрос для защиты от SQL-инъекций
+        cursor.execute(
+            "INSERT INTO write_test (payload) VALUES (%s) RETURNING id",
+            (body.payload,)
+        )
+        write_id = cursor.fetchone()['id']
+        conn.commit()
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+
+    return {"id": write_id}
+
+
+@app.get("/debug/db-pool-stats")
+def db_pool_stats():
+    """Счётчики выданных соединений по пулам (master/replicas), без auth."""
+    # Копия, чтобы наружу не уходила ссылка на живой счётчик.
+    return dict(_POOL_STATS)
+
 
 @app.post("/login")
 def login(form_data: OAuth2PasswordRequestForm = Depends()):
@@ -86,7 +122,7 @@ def login(form_data: OAuth2PasswordRequestForm = Depends()):
     cursor.execute("SELECT id, password_hash FROM users WHERE username = %s", (form_data.username,))
     db_user = cursor.fetchone()
     cursor.close()
-    conn.close()
+    put_db_connection(conn)
     
     if not db_user or not verify_password(form_data.password, db_user['password_hash']):
         raise HTTPException(
@@ -100,7 +136,7 @@ def login(form_data: OAuth2PasswordRequestForm = Depends()):
 
 @app.get("/user/get/{user_id}", response_model=UserResponse)
 def get_user(user_id: int, current_user: str = Depends(get_current_user)):
-    conn = get_db_connection()
+    conn = get_db_connection("replica")
     cursor = conn.cursor()
     
     # Параметризованный запрос, не возвращаем пароль
@@ -111,12 +147,49 @@ def get_user(user_id: int, current_user: str = Depends(get_current_user)):
     cursor.execute(query, (user_id,))
     user = cursor.fetchone()
     cursor.close()
-    conn.close()
+    put_db_connection(conn)
     
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     
     return user
+
+
+@app.get("/user/search", response_model=list[UserResponse])
+def search_users(
+    first_name: str,
+    last_name: str,
+    limit: int = Query(20, ge=1, le=100),
+    current_user: str = Depends(get_current_user),
+):
+    """Поиск анкет по префиксу имени И фамилии одновременно.
+
+    Запрос вида: first_name LIKE 'Во%' AND last_name LIKE 'См%' ORDER BY id.
+    Параметризация (%s) — подстановочные знаки (%) добавляются на стороне
+    приложения, сам пользовательский ввод в SQL не попадает.
+    """
+    conn = get_db_connection("replica")
+    cursor = conn.cursor()
+
+    query = """
+        SELECT id, first_name, last_name, birth_date::text, gender, interests, city
+        FROM users
+        WHERE first_name LIKE %s AND last_name LIKE %s
+        ORDER BY id
+        LIMIT %s
+    """
+    cursor.execute(query, (first_name + "%", last_name + "%", limit))
+    rows = cursor.fetchall()
+    cursor.close()
+    put_db_connection(conn)
+
+    return [
+        UserResponse(
+            id=r['id'], first_name=r['first_name'], last_name=r['last_name'],
+            birth_date=r['birth_date'], gender=r['gender'],
+            interests=r['interests'], city=r['city'],
+        ) for r in rows
+    ]
 
 if __name__ == "__main__":
     import uvicorn

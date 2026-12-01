@@ -1,0 +1,51 @@
+services:
+  db-master:
+    image: postgres:18
+    container_name: social_master
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: social_network
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql
+      - ./replication/master/master-init.sql:/docker-entrypoint-initdb.d/02-init.sql
+    command: postgres -c 'max_wal_size=2GB' -c 'wal_keep_size=1GB'
+
+  db-replica-1:
+    image: postgres:18
+    container_name: social_replica1
+    depends_on:
+      - db-master
+    environment:
+      PGDATA: /var/lib/postgresql/data
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: social_network
+      MASTER_HOST: db-master
+      APPLICATION_NAME: replica_a
+    entrypoint: bash /opt/bootstrap.sh
+    volumes:
+      - ./replication/replica/bootstrap.sh:/opt/bootstrap.sh:ro
+    ports:
+      - "5433:5432"
+
+  db-replica-2:
+    image: postgres:18
+    container_name: social_replica2
+    depends_on:
+      - db-master
+    environment:
+      PGDATA: /var/lib/postgresql/data
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: social_network
+      MASTER_HOST: db-master
+      APPLICATION_NAME: replica_b
+    entrypoint: bash /opt/bootstrap.sh
+    volumes:
+      - ./replication/replica/bootstrap.sh:/opt/bootstrap.sh:ro
+    ports:
+      - "5434:5432"

@@ -1,0 +1,5 @@
+scenario,phase,concurrency,duration_s,requests,errors,rps,avg_ms,p50_ms,p95_ms,p99_ms,max_ms
+repl_after,after,1,15.0,2815,0,187.6,5.3,4.9,6.6,8.3,131.0
+repl_after,after,10,15.0,4476,0,297.8,33.6,15.5,100.2,148.2,218.3
+repl_after,after,100,15.7,2073,0,132.4,739.1,543.3,2133.0,3160.0,5211.4
+repl_after,after,1000,19.9,2304,0,116.0,6988.0,5236.0,17275.7,18104.1,19646.2

@@ -11,30 +11,56 @@
 ## Запуск приложения
 
 1. **Запуск базы данных PostgreSQL:**
-   Выполните команду в корне проекта:
 
-    ```bash
-    docker-compose up -d
-    ```
+Выполните команду в корне проекта:
 
-База данных поднимется на `localhost:5432`, скрипт `init.sql` выполнится автоматически.
+*Для запуска в одиночном режиме:*
 
-2. **Установка зависимостей Python:**\
+  ```bash
+  docker-compose up -d
+  ```
+
+База данных поднимется на `localhost:5432`, скрипт инициализации БД выполнится автоматически.
+
+*Для запуска в режиме кластера с 2-мя репликами:*
+
+```bash
+docker compose -f docker-compose.replication.yml up -d
+```
+
+2. **Установка зависимостей Python:**
    Рекомендуется использовать виртуальное окружение:
 
-   ```bash
-   python -m venv venv
-   source venv/bin/activate  # для Windows: venv\Scripts\activate
-   pip install -r requirements.txt
-   ```
+    ```bash
+    python -m venv venv
+    source venv/bin/activate  # для Windows: venv\Scripts\activate
+    pip install -r requirements.txt
+    ```
 
 3. **Запуск приложения:**
 
-   ```bash
-   python main.py
-   ```
+    ```bash
+    python main.py
+    ```
+  
+  В режиме кластера с двумя репликами:
 
-   Приложение будет доступно по адресу: `http://localhost:8000`\
+  ```bash
+  DB_HOST='localhost' REPLICA_URLS='localhost:5433,localhost:5434' venv/Scripts/python.exe main.py
+  ```
+
+Структура кластера:
+
+- мастер `social_master:5432`
+- streaming-реплики
+  - `social_replica1:5433` (`replica_a`)
+  - `social_replica2:5434` (`replica_b`)
+
+Примечание: в кластерных compose-файлах настроены `POSTGRES_HOST_AUTH_METHOD: trust`
+и trust-доступ для роли `replicator` — осознанная лабораторная настройка,
+в реальном окружении её использовать нельзя (SCRAM + отдельный pg_hba).
+
+   Приложение будет доступно по адресу: `http://localhost:8000`
    Документация Swagger UI: `http://localhost:8000/docs`
 
 ## Тестирование через Postman
