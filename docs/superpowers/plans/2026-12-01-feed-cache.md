@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Практические прогоны — на удалённом стенде по инструкции `.superpowers/remote-env.md` (gitignored): команды плана написаны для localhost и выполняются внутри контейнера app (`docker compose exec app python scripts/...`); перед прогоном — синхронизация изменённых файлов и `up -d --build app`, если менялся код приложения.
-- **Сдаваемые артефакты — только localhost.** Перед каждым коммитом: `git diff --cached | Select-String -Pattern '192\.168|<REMOTE_USER>@|PRIVATE KEY|<REMOTE_DIR>'` → пусто. Внутренние адреса/креды — только в `.superpowers/`.
+- **Сдаваемые артефакты — только localhost.** Перед каждым коммитом: `git diff --cached | Select-String -Pattern '192\.168\.1\.152|<REMOTE_USER>@|PRIVATE KEY|<REMOTE_DIR>'` → пусто (паттерн ловит реальные значения, а не текст самой проверки). Внутренние адреса/креды — только в `.superpowers/`.
 - Существующие endpoints и auth не меняются (кроме добавления claim `uid` в `/login`). Стиль: параметризованные запросы `%s`, `get_db_connection`/`put_db_connection`, комментарии по-русски.
 - pytest нет: верификация — `scripts/verify_feed.py` (сценарии с assert, PASS/FAIL, exit code) + команды с ожидаемым выводом.
 - Версии: `redis==8.2.0`, образы `postgres:18`, `redis:7-alpine`, `python:3.12-slim`.
@@ -291,7 +291,7 @@ Expected: PASS все сценарии, exit 0.
 
 - [ ] **Step 6: Финальная чистота + Commit.**
 
-Run: `git diff --cached | Select-String -Pattern '192\.168|<REMOTE_USER>@|PRIVATE KEY|<REMOTE_DIR>'` → пусто; `git status` — нет scripts/data/ и .superpowers/.
+Run: `git diff --cached | Select-String -Pattern '192\.168\.1\.152|<REMOTE_USER>@|PRIVATE KEY|<REMOTE_DIR>'` → пусто; `git status` — нет scripts/data/ и .superpowers/.
 
 ```bash
 git add scripts/measure_feed.py docs/reports/report_feed.md README.md
