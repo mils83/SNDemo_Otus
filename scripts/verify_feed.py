@@ -9,6 +9,7 @@
 PASS/FAIL по каждому сценарию, exit 1 при любом FAIL.
 """
 import os
+import subprocess
 import sys
 import traceback
 import uuid
@@ -241,6 +242,82 @@ def scenario_cold_key():
         "холодная лента перестроена из БД целиком, а не частичным fan-out"
 
 
+def scenario_lazy_rebuild():
+    """Промах ключа ленты -> ленивая перестройка из БД == эталонный SQL."""
+    from feed_cache import get_redis
+
+    s = uuid.uuid4().hex[:8]
+    a_id, a_tok = register(f"a_{s}")
+    b_id, b_tok = register(f"b_{s}")
+    assert client.put(f"/friend/add/{b_id}", headers=auth(a_tok)).status_code == 200
+    ids = [_make_post(b_tok, f"пост {i}") for i in range(5)]
+    _feed(a_tok)  # прогрев
+
+    get_redis().flushdb()
+    feed = _feed(a_tok)
+    assert [p["id"] for p in feed] == list(reversed(ids))
+    rows = db_rows(
+        "SELECT p.id::text FROM posts p JOIN friends f ON f.friend_id = p.author_user_id "
+        "WHERE f.user_id = %s ORDER BY p.seq DESC LIMIT 1000", (a_id,)
+    )
+    assert [p["id"] for p in feed] == [r['id'] for r in rows], "лента == эталонный SQL"
+    r = get_redis()
+    assert all(r.exists(f"post:{i}") for i in ids), "тела постов снова в кэше"
+
+
+def scenario_rebuild_script():
+    """Явная перестройка скриптом rebuild_feeds.py --user-id."""
+    from feed_cache import get_redis
+
+    s = uuid.uuid4().hex[:8]
+    a_id, a_tok = register(f"a_{s}")
+    b_id, b_tok = register(f"b_{s}")
+    assert client.put(f"/friend/add/{b_id}", headers=auth(a_tok)).status_code == 200
+    ids = [_make_post(b_tok, f"пост {i}") for i in range(5)]
+    _feed(a_tok)
+
+    get_redis().flushdb()
+    subprocess.run([sys.executable, "scripts/rebuild_feeds.py", "--user-id", str(a_id)], check=True)
+    r = get_redis()
+    assert r.zcard(f"feed:{a_id}") == 5, "скрипт перестроил ленту"
+    assert [p["id"] for p in _feed(a_tok)] == list(reversed(ids))
+
+
+def scenario_feed_cap():
+    """В ленте ровно 1000 самых свежих; offset за пределами -> пусто."""
+    from feed_cache import get_redis
+    from psycopg2.extras import execute_values
+
+    s = uuid.uuid4().hex[:8]
+    a_id, a_tok = register(f"a_{s}")
+    b_id, b_tok = register(f"b_{s}")
+    assert client.put(f"/friend/add/{b_id}", headers=auth(a_tok)).status_code == 200
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        execute_values(
+            cur, "INSERT INTO posts (id, author_user_id, text) VALUES %s",
+            [(str(uuid.uuid4()), b_id, f"массовый пост {i}") for i in range(1050)]
+        )
+        conn.commit()
+    finally:
+        cur.close()
+        put_db_connection(conn)
+
+    subprocess.run([sys.executable, "scripts/rebuild_feeds.py", "--user-id", str(a_id)], check=True)
+    assert get_redis().zcard(f"feed:{a_id}") == 1000, "обрезка до 1000"
+
+    feed = _feed(a_tok, "?limit=1000")
+    assert len(feed) == 1000
+    newest = db_rows(
+        "SELECT id::text FROM posts WHERE author_user_id = %s ORDER BY seq DESC LIMIT 1",
+        (b_id,)
+    )[0]['id']
+    assert feed[0]["id"] == newest, "первый — самый свежий"
+    assert _feed(a_tok, "?offset=1000") == [], "offset за пределами кэша -> пусто"
+
+
 SCENARIOS = [
     ("scenario_friends", scenario_friends),
     ("scenario_posts_crud", scenario_posts_crud),
@@ -248,6 +325,9 @@ SCENARIOS = [
     ("scenario_feed_basic", scenario_feed_basic),
     ("scenario_feed_invalidation", scenario_feed_invalidation),
     ("scenario_cold_key", scenario_cold_key),
+    ("scenario_lazy_rebuild", scenario_lazy_rebuild),
+    ("scenario_rebuild_script", scenario_rebuild_script),
+    ("scenario_feed_cap", scenario_feed_cap),
 ]
 
 
