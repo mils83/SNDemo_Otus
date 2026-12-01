@@ -39,7 +39,7 @@ def main():
     ids = load_ids(args.csv)
 
     conn = psycopg2.connect(
-        host=os.getenv("DB_HOST", "192.168.1.152"),
+        host=os.getenv("DB_HOST", "localhost"),
         port=args.dbport,
         dbname=os.getenv("DB_NAME", "social_network"),
         user=os.getenv("DB_USER", "postgres"),

@@ -191,7 +191,7 @@ pg_stat_replication;`):
 Через 15.0 c после старта клиента (10:39:47.7), во время фазы замера:
 
 ```bash
-$ docker compose -f /home/mils/ndemo9/docker-compose.replication.yml kill -s KILL db-master
+$ docker compose -f docker-compose.replication.yml kill -s KILL db-master
  Container social_master Killing
  Container social_master Killed
 ```
@@ -357,21 +357,18 @@ lost = 0
 
 ## Приложение A. Протокол воспроизведения «с нуля»
 
-Команды - как фактически выполнялись в этой ДЗ (Docker-демон - удалённый хост
-`192.168.1.152`, репозиторий синхронизирован в `/home/mils/ndemo9`, приложение -
-локально на Windows; при локальном Docker ssh-команды заменяются локальными
-`cat ... | docker exec -i ...`).
+Команды - для локального Docker: репозиторий и Docker-демон на одной машине
+(Windows, PowerShell), команды выполняются из корня репозитория.
 
 1. **Базовая линия (до) - одиночный узел.** Поднять базовый
-   `docker-compose.yml` (контейнер `social_db`, порт 5432: локально -
-   `docker-compose up -d`, на удалённом хосте -
-   `pwsh -File scripts/docker-remote.ps1 -Compose docker-compose.yml -Command "up -d"`),
+   `docker-compose.yml` (контейнер `social_db`, порт 5432:
+   `docker compose up -d`),
    сгенерировать данные и накатить индексы:
 
     ```powershell
-    $env:DB_HOST='192.168.1.152'
+    $env:DB_HOST='localhost'
     venv\Scripts\python.exe scripts\generate_data.py
-    ssh mils@192.168.1.152 "cd /home/mils/ndemo9 && cat scripts/create_indexes.sql | docker exec -i social_db psql -U postgres -d social_network -Atf -"
+    Get-Content scripts\create_indexes.sql | docker exec -i social_db psql -U postgres -d social_network -Atf -
     ```
 
 2. **Бекенд одиночного режима** (только `DB_HOST`, без `REPLICA_URLS`) и
@@ -388,15 +385,15 @@ lost = 0
    контроль: `SELECT count(*) FROM users` = `1000000` на всех трёх узлах):
 
     ```powershell
-    $env:DB_HOST='192.168.1.152'
+    $env:DB_HOST='localhost'
     venv\Scripts\python.exe scripts\generate_data.py
-    ssh mils@192.168.1.152 "cd /home/mils/ndemo9 && cat scripts/create_indexes.sql | docker exec -i social_master psql -U postgres -d social_network -Atf -"
+    Get-Content scripts\create_indexes.sql | docker exec -i social_master psql -U postgres -d social_network -Atf -
     ```
 
 5. **Кворум `FIRST 1`** на мастере:
 
     ```powershell
-    ssh mils@192.168.1.152 "cd /home/mils/ndemo9 && cat replication/enable_quorum.sql | docker exec -i social_master psql -U postgres -d social_network -Atf -"
+    Get-Content replication\enable_quorum.sql | docker exec -i social_master psql -U postgres -d social_network -Atf -
     ```
 
    Проверка: `sync_state` подтверждающей реплики - `sync`, второй -
@@ -418,20 +415,22 @@ lost = 0
 
 Кластер: мастер `social_master:5432`, реплики `social_replica1:5433`
 (`replica_a`) и `social_replica2:5434` (`replica_b`), синхронный кворум
-`FIRST 1` включён (`ALTER SYSTEM` на мастере, см. раздел 5). Docker - на
-удалённом хосте `192.168.1.152`, приложение - локально. Фактические результаты
+`FIRST 1` включён (`ALTER SYSTEM` на мастере, см. раздел 5). Docker и
+приложение - локально, на одной машине; команды выполняются из корня
+репозитория. Фактические результаты
 прогона 2026-11-04 - раздел 6.
 
-1. Синхронизация исходников на Docker-хост:
+1. Проверка состояния кластера перед прогоном (исходники никуда
+   синхронизировать не нужно - репозиторий и Docker на одной машине):
 
     ```powershell
-    pwsh -File scripts/docker-remote.ps1 -Sync
+    docker compose -f docker-compose.replication.yml ps
     ```
 
 2. Бекенд против исходного мастера (порт 8000; в отдельном окне/фоне):
 
     ```powershell
-    $env:DB_HOST='192.168.1.152'; $env:REPLICA_URLS='192.168.1.152:5433,192.168.1.152:5434'
+    $env:DB_HOST='localhost'; $env:REPLICA_URLS='localhost:5433,localhost:5434'
     venv\Scripts\python.exe main.py
     ```
 
@@ -448,7 +447,7 @@ lost = 0
 4. Через ~15 c после старта клиента - убийство мастера (аналог kill -9):
 
     ```powershell
-    ssh mils@192.168.1.152 "docker compose -f /home/mils/ndemo9/docker-compose.replication.yml kill -s KILL db-master"
+    docker compose -f docker-compose.replication.yml kill -s KILL db-master
     ```
 
 5. Дождаться самостоятельного завершения клиента (подвисшие записи
@@ -456,8 +455,8 @@ lost = 0
 
 6. Ручное повышение самой продвинутой реплики:
 
-    ```powershell
-    ssh mils@192.168.1.152 "cd /home/mils/ndemo9 && bash scripts/promote_replica.sh"
+    ```bash
+    bash scripts/promote_replica.sh
     ```
 
    Скрипт сравнивает `pg_last_wal_replay_lsn()` реплик (ничья &rarr;
@@ -465,8 +464,9 @@ lost = 0
    `pg_is_in_recovery() = f`, ставит на новом мастере
    `wal_keep_size = '1GB'` и печатает `PROMOTED=<container>` /
    `MASTER_PORT=<5433|5434>`. `promote_replica.sh` работает `docker exec`
-   локально, поэтому на удалённом Docker-хосте его запускают по ssh (команда
-   выше); при локальном Docker — `bash scripts/promote_replica.sh`. Повышенный узел **не пересоздавать** - его
+   локально, поэтому запускается прямо из корня репозитория (команда выше,
+   bash - например, из Git Bash; в прогоне 2026-11-04 использовалась
+   PowerShell-версия с той же логикой, см. 6.3). Повышенный узел **не пересоздавать** - его
    PGDATA в слое контейнера, `up`/`restart` означает потерю всех данных.
 
 7. Переподключение выжившей реплики (контейнер пересоздаётся, свежий
@@ -474,7 +474,8 @@ lost = 0
    `docker-compose.failover.yml`; здесь повышение получило `social_replica1`):
 
     ```powershell
-    ssh mils@192.168.1.152 "cd /home/mils/ndemo9 && docker compose -f docker-compose.replication.yml -f docker-compose.failover.yml rm -sf db-replica-2 && docker compose -f docker-compose.replication.yml -f docker-compose.failover.yml up -d db-replica-2"
+    docker compose -f docker-compose.replication.yml -f docker-compose.failover.yml rm -sf db-replica-2
+    docker compose -f docker-compose.replication.yml -f docker-compose.failover.yml up -d db-replica-2
     ```
 
    Внимание: `depends_on` может поднять убитый старый мастер - остановите
@@ -498,7 +499,7 @@ lost = 0
 9. Перезапуск бекенда на новую топологию (мастер 5433, реплика 5434):
 
     ```powershell
-    $env:DB_HOST='192.168.1.152'; $env:DB_PORT='5433'; $env:REPLICA_URLS='192.168.1.152:5434'
+    $env:DB_HOST='localhost'; $env:DB_PORT='5433'; $env:REPLICA_URLS='localhost:5434'
     venv\Scripts\python.exe main.py
     ```
 
