@@ -116,7 +116,7 @@ SELECT
 FROM r, cfg
 """
 
-DB_HOST = os.getenv("DB_HOST", "<REMOTE_HOST>")
+DB_HOST = os.getenv("DB_HOST", "localhost")
 
 if __name__ == "__main__":
     conn = psycopg2.connect(host=DB_HOST, port=5432, dbname="social_network",

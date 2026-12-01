@@ -18,7 +18,7 @@ QUERIES = [
 out_path = os.path.join(os.path.dirname(__file__), "..", "reports",
                         f"explain_{PHASE}.txt")
 
-conn = psycopg2.connect(host=os.getenv("DB_HOST", "<REMOTE_HOST>"),
+conn = psycopg2.connect(host=os.getenv("DB_HOST", "localhost"),
                         dbname="social_network", user="postgres",
                         password="postgres")
 cur = conn.cursor()
