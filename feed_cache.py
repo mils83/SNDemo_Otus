@@ -53,6 +53,20 @@ return 1
 """
 
 
+# Чтение страницы ленты одним RTT: EXISTS + ZREVRANGE + MGET тел на сервере.
+# KEYS[1] — ключ ленты, ARGV — offset, limit.
+# Ответ: nil — ключа нет (нужна перестройка); [] — страница пуста;
+# иначе {ids, raws} (raws содержит false для промахов тел).
+_READ_FEED_LUA = """
+if redis.call('EXISTS', KEYS[1]) == 0 then return nil end
+local ids = redis.call('ZREVRANGE', KEYS[1], tonumber(ARGV[1]), tonumber(ARGV[1]) + tonumber(ARGV[2]) - 1)
+if #ids == 0 then return {} end
+local keys = {}
+for i, id in ipairs(ids) do keys[i] = 'post:' .. id end
+return {ids, redis.call('MGET', unpack(keys))}
+"""
+
+
 def get_redis() -> redis.Redis:
     """Ленивый синглтон клиента (стиль database.py)."""
     global _redis_client
@@ -212,18 +226,19 @@ def sql_feed(conn, user_id: int, offset: int, limit: int) -> list:
 
 
 def get_feed(conn, user_id: int, offset: int, limit: int) -> list:
-    """Лента из кэша: ZREVRANGE + MGET тел. Промах ключа — ленивая
-    перестройка; промах тела — добор из БД; RedisError — SQL-fallback."""
+    """Лента из кэша: страница читается одним Lua-вызовом (1 RTT).
+    Промах ключа — ленивая перестройка; промах тела — добор из БД;
+    RedisError — SQL-fallback."""
     try:
         r = get_redis()
         key = _feed_key(user_id)
-        if not r.exists(key):
+        res = r.register_script(_READ_FEED_LUA)(keys=[key], args=[offset, limit])
+        if res is None:
             posts = rebuild_feed(conn, user_id)
             return posts[offset:offset + limit]
-        ids = r.zrevrange(key, offset, offset + limit - 1)
-        if not ids:
-            return []
-        raws = r.mget([_post_key(i) for i in ids])
+        if not res:
+            return []  # страница пуста (offset за пределами ленты)
+        ids, raws = res
         result = []
         for post_id, raw in zip(ids, raws):
             if raw:

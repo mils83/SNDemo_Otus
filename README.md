@@ -10,17 +10,19 @@
 
 ## Запуск приложения
 
-1. **Запуск базы данных PostgreSQL:**
+1. **Запуск стека в Docker:**
 
 Выполните команду в корне проекта:
 
 *Для запуска в одиночном режиме:*
 
   ```bash
-  docker-compose up -d
+  docker-compose up -d --build
   ```
 
-База данных поднимется на `localhost:5432`, скрипт инициализации БД выполнится автоматически.
+Поднимается весь стек: PostgreSQL (`localhost:5432`, скрипт инициализации
+выполняется автоматически), Redis (`localhost:6379`) и приложение
+(`http://localhost:8000`). Для ДЗ «Лента» этого достаточно — см. раздел ниже.
 
 *Для запуска в режиме кластера с 2-мя репликами:*
 
@@ -62,6 +64,42 @@ docker compose -f docker-compose.replication.yml up -d
 
    Приложение будет доступно по адресу: `http://localhost:8000`
    Документация Swagger UI: `http://localhost:8000/docs`
+
+## ДЗ «Лента постов от друзей» (кэширование)
+
+Лента постов друзей (последние 1000, новые сверху) формируется и хранится
+в Redis и читается из кэша; при записи поста он рассылается в ленты друзей
+(fan-out), инвалидация — на все события (create/update/delete поста,
+add/delete друга). Перестройка кэшей из БД — ленивая при промахе и явная
+скриптом. Отчёт: [docs/reports/report_feed.md](docs/reports/report_feed.md).
+
+Запуск — `docker-compose up -d --build` (стек db + redis + app, см. выше).
+Служебные скрипты выполняются внутри контейнера приложения:
+
+```bash
+# тестовые данные (1 млн анкет + дружбы и посты из posts.txt Otus)
+docker compose exec app python scripts/generate_data.py
+docker compose exec app python scripts/generate_posts.py --users 1000 --friends 10
+
+# перестройка кэшей лент из БД
+docker compose exec app python scripts/rebuild_feeds.py [--user-id N]
+
+# сквозная верификация (9 сценариев: инвалидация, холодный ключ, лимит 1000)
+docker compose exec app python scripts/verify_feed.py
+
+# замер «лента из кэша vs SQL»
+docker compose exec app python scripts/measure_feed.py --requests 200
+```
+
+Новые endpoints (Bearer JWT, Swagger UI: `http://localhost:8000/docs`):
+`PUT /friend/add/{user_id}` (алиас `/friend/set/{user_id}`),
+`PUT /friend/delete/{user_id}`, `POST /post/create`, `PUT /post/update`,
+`PUT /post/delete/{id}`, `GET /post/get/{id}`,
+`GET /post/feed?offset=0&limit=10`.
+
+При запуске приложения вне Docker (`python main.py`) нужны доступные
+PostgreSQL и Redis; по умолчанию используются `localhost:5432` и
+`redis://localhost:6379/0` (переопределяются env `DB_HOST`, `REDIS_URL`).
 
 ## Тестирование через Postman
 
