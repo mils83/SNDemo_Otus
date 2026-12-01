@@ -135,15 +135,25 @@ def fanout_post(post_id: str, seq: int, friend_ids: list) -> None:
         logger.warning("fanout_post: Redis недоступен, пост %s не разослан", post_id)
 
 
-def remove_post_from_feeds(post_id: str, friend_ids: list) -> None:
-    """ZREM не создаёт ключ — проверка тёплого ключа не нужна."""
+def remove_post_from_feeds(conn, post_id: str, friend_ids: list) -> None:
+    """ZREM не создаёт ключ — проверка тёплого ключа не нужна.
+    Если лента была полной (1000), после удаления в неё должен подняться
+    1001-й пост — перестраиваем такую ленту из БД."""
     if not friend_ids:
         return
     try:
-        pipe = get_redis().pipeline()
+        r = get_redis()
+        pipe = r.pipeline()
+        for u in friend_ids:
+            pipe.zcard(_feed_key(u))
+        cards = pipe.execute()
+        pipe = r.pipeline()
         for u in friend_ids:
             pipe.zrem(_feed_key(u), post_id)
         pipe.execute()
+        for u, card in zip(friend_ids, cards):
+            if card >= FEED_LIMIT:
+                rebuild_feed(conn, u)
     except redis.RedisError:
         logger.warning("remove_post_from_feeds: Redis недоступен, пост %s не убран из лент", post_id)
 
@@ -180,12 +190,19 @@ def backfill_friend_feed(conn, user_id: int, friend_id: int) -> None:
 
 def remove_friend_posts(conn, user_id: int, friend_id: int) -> None:
     """После удаления друга: его посты из моей ленты. В ленте <= 1000 постов
-    всего, поэтому посты автора в ней — подмножество его последних 1000."""
+    всего, поэтому посты автора в ней — подмножество его последних 1000.
+    Если лента была полной, вытесненные посты оставшихся друзей должны
+    подняться — перестраиваем такую ленту из БД."""
     rows = _author_posts(conn, friend_id)
     if not rows:
         return
     try:
-        get_redis().zrem(_feed_key(user_id), *[r['id'] for r in rows])
+        r = get_redis()
+        key = _feed_key(user_id)
+        card = r.zcard(key)
+        r.zrem(key, *[r_['id'] for r_ in rows])
+        if card >= FEED_LIMIT:
+            rebuild_feed(conn, user_id)
     except redis.RedisError:
         logger.warning("remove_friend_posts: Redis недоступен, лента %s не очищена", user_id)
 
@@ -215,7 +232,11 @@ def rebuild_feed(conn, user_id: int) -> list:
 
 
 def sql_feed(conn, user_id: int, offset: int, limit: int) -> list:
-    """Деградация при недоступном Redis: лента собирается SQL-запросом."""
+    """Деградация при недоступном Redis: лента собирается SQL-запросом.
+    Граница 1000 соблюдается так же, как в кэше."""
+    if offset >= FEED_LIMIT:
+        return []
+    limit = min(limit, FEED_LIMIT - offset)
     cursor = conn.cursor()
     try:
         cursor.execute(FEED_SQL + " LIMIT %s OFFSET %s", (user_id, limit, offset))

@@ -318,6 +318,149 @@ def scenario_feed_cap():
     assert _feed(a_tok, "?offset=1000") == [], "offset за пределами кэша -> пусто"
 
 
+def scenario_uuid_forms():
+    """Альтернативные записи UUID (uppercase, без дефисов) — тот же пост:
+    инвалидация update/delete обязана работать по каноническому ключу."""
+    s = uuid.uuid4().hex[:8]
+    a_id, a_tok = register(f"a_{s}")
+    b_id, b_tok = register(f"b_{s}")
+    assert client.put(f"/friend/add/{b_id}", headers=auth(a_tok)).status_code == 200
+
+    pid = _make_post(a_tok, "оригинал")
+    _feed(b_tok)  # прогрев ленты B
+
+    upper = pid.upper()
+    r = client.put("/post/update", json={"id": upper, "text": "через uppercase"}, headers=auth(a_tok))
+    assert r.status_code == 200, f"update uppercase: {r.status_code} {r.text}"
+    r = client.get(f"/post/get/{pid}", headers=auth(a_tok))
+    assert r.json()["text"] == "через uppercase", "update uppercase не инвалидировал канонический кэш"
+    texts = {p["id"]: p["text"] for p in _feed(b_tok)}
+    assert texts[pid] == "через uppercase", "лента показывает устаревший текст после update uppercase"
+    r = client.get(f"/post/get/{upper}", headers=auth(a_tok))
+    assert r.status_code == 200 and r.json()["id"] == pid
+
+    nodash = pid.replace("-", "")
+    r = client.put(f"/post/delete/{nodash}", headers=auth(a_tok))
+    assert r.status_code == 200, f"delete без дефисов: {r.status_code} {r.text}"
+    r = client.get(f"/post/get/{pid}", headers=auth(a_tok))
+    assert r.status_code == 404, "delete без дефисов не удалил канонический кэш"
+    assert pid not in {p["id"] for p in _feed(b_tok)}, "удалённый пост остался в ленте"
+
+
+def scenario_sql_cap():
+    """SQL-fallback соблюдает границу 1000 так же, как кэш."""
+    from feed_cache import sql_feed
+    from psycopg2.extras import execute_values
+
+    s = uuid.uuid4().hex[:8]
+    a_id, a_tok = register(f"a_{s}")
+    b_id, b_tok = register(f"b_{s}")
+    assert client.put(f"/friend/add/{b_id}", headers=auth(a_tok)).status_code == 200
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        execute_values(
+            cur, "INSERT INTO posts (id, author_user_id, text) VALUES %s",
+            [(str(uuid.uuid4()), b_id, f"пост {i}") for i in range(1050)]
+        )
+        conn.commit()
+    finally:
+        cur.close()
+        put_db_connection(conn)
+
+    conn = get_db_connection()
+    try:
+        assert sql_feed(conn, a_id, 1000, 10) == [], "offset=1000 в SQL-fallback -> пусто"
+        assert len(sql_feed(conn, a_id, 990, 20)) == 10, "страница не пересекает границу 1000"
+    finally:
+        put_db_connection(conn)
+
+
+def scenario_delete_full_feed():
+    """Delete на полной ленте: 1001-й пост поднимается; fan-out держит 1000."""
+    from feed_cache import get_redis
+    from psycopg2.extras import execute_values
+
+    s = uuid.uuid4().hex[:8]
+    a_id, a_tok = register(f"a_{s}")
+    b_id, b_tok = register(f"b_{s}")
+    assert client.put(f"/friend/add/{b_id}", headers=auth(a_tok)).status_code == 200
+
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        execute_values(
+            cur, "INSERT INTO posts (id, author_user_id, text) VALUES %s",
+            [(str(uuid.uuid4()), b_id, f"пост {i}") for i in range(1001)]
+        )
+        conn.commit()
+    finally:
+        cur.close()
+        put_db_connection(conn)
+    subprocess.run([sys.executable, "scripts/rebuild_feeds.py", "--user-id", str(a_id)], check=True)
+
+    feed = _feed(a_tok, "?limit=1000")
+    assert len(feed) == 1000
+    rows = db_rows(
+        "SELECT id::text FROM posts WHERE author_user_id = %s ORDER BY seq DESC LIMIT 1001",
+        (b_id,)
+    )
+    newest, the_1001 = rows[0]['id'], rows[1000]['id']
+    assert the_1001 not in {p["id"] for p in feed}
+
+    r = client.put(f"/post/delete/{newest}", headers=auth(b_tok))
+    assert r.status_code == 200
+    feed2 = _feed(a_tok, "?limit=1000")
+    assert len(feed2) == 1000, "после delete на полной ленте должен подняться 1001-й пост"
+    assert the_1001 in {p["id"] for p in feed2}
+    assert newest not in {p["id"] for p in feed2}
+
+    # Fan-out на полной ленте: обрезка держит 1000, новый пост первый.
+    p_new = _make_post(b_tok, "свежий")
+    assert get_redis().zcard(f"feed:{a_id}") == 1000, "fan-out обрезка на полной ленте"
+    assert _feed(a_tok, "?limit=1")[0]["id"] == p_new
+
+
+def scenario_unfriend_full_feed():
+    """Unfriend на полной ленте: вытесненные посты оставшихся друзей поднимаются."""
+    from psycopg2.extras import execute_values
+
+    s = uuid.uuid4().hex[:8]
+    a_id, a_tok = register(f"a_{s}")
+    b_id, b_tok = register(f"b_{s}")
+    c_id, c_tok = register(f"c_{s}")
+    assert client.put(f"/friend/add/{b_id}", headers=auth(a_tok)).status_code == 200
+    assert client.put(f"/friend/add/{c_id}", headers=auth(a_tok)).status_code == 200
+
+    # C: 10 старых постов, B: 1000, C: 10 новых -> в ленте 10 новых C + 990 B,
+    # 10 старых C вытеснены обрезкой.
+    c_old = [_make_post(c_tok, f"C old {i}") for i in range(10)]
+    conn = get_db_connection()
+    cur = conn.cursor()
+    try:
+        execute_values(
+            cur, "INSERT INTO posts (id, author_user_id, text) VALUES %s",
+            [(str(uuid.uuid4()), b_id, f"B {i}") for i in range(1000)]
+        )
+        conn.commit()
+    finally:
+        cur.close()
+        put_db_connection(conn)
+    c_new = [_make_post(c_tok, f"C new {i}") for i in range(10)]
+    subprocess.run([sys.executable, "scripts/rebuild_feeds.py", "--user-id", str(a_id)], check=True)
+
+    feed = _feed(a_tok, "?limit=1000")
+    assert len(feed) == 1000
+    assert set(c_new) <= {p["id"] for p in feed}
+    assert not (set(c_old) & {p["id"] for p in feed}), "старые посты C вытеснены"
+
+    r = client.put(f"/friend/delete/{b_id}", headers=auth(a_tok))
+    assert r.status_code == 200
+    feed2 = _feed(a_tok, "?limit=1000")
+    assert {p["id"] for p in feed2} == set(c_old) | set(c_new), \
+        "после unfriend поднялись вытесненные посты C"
+
+
 SCENARIOS = [
     ("scenario_friends", scenario_friends),
     ("scenario_posts_crud", scenario_posts_crud),
@@ -328,6 +471,10 @@ SCENARIOS = [
     ("scenario_lazy_rebuild", scenario_lazy_rebuild),
     ("scenario_rebuild_script", scenario_rebuild_script),
     ("scenario_feed_cap", scenario_feed_cap),
+    ("scenario_uuid_forms", scenario_uuid_forms),
+    ("scenario_sql_cap", scenario_sql_cap),
+    ("scenario_delete_full_feed", scenario_delete_full_feed),
+    ("scenario_unfriend_full_feed", scenario_unfriend_full_feed),
 ]
 
 
