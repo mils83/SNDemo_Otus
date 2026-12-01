@@ -151,10 +151,103 @@ def scenario_old_token():
     assert r.status_code == 200, f"old token create: {r.status_code} {r.text}"
 
 
+def _make_post(token: str, text: str) -> str:
+    r = client.post("/post/create", json={"text": text}, headers=auth(token))
+    assert r.status_code == 200, f"create: {r.status_code} {r.text}"
+    return r.json()
+
+
+def _feed(token: str, query: str = "") -> list:
+    r = client.get(f"/post/feed{query}", headers=auth(token))
+    assert r.status_code == 200, f"feed: {r.status_code} {r.text}"
+    return r.json()
+
+
+def scenario_feed_basic():
+    s = uuid.uuid4().hex[:8]
+    a_id, a_tok = register(f"a_{s}")
+    b_id, b_tok = register(f"b_{s}")
+    c_id, c_tok = register(f"c_{s}")
+    assert client.put(f"/friend/add/{b_id}", headers=auth(a_tok)).status_code == 200
+    assert client.put(f"/friend/add/{c_id}", headers=auth(b_tok)).status_code == 200
+
+    ids = [_make_post(b_tok, f"пост B {i}") for i in range(3)]
+    own_id = _make_post(a_tok, "пост A")
+
+    feed = _feed(a_tok)
+    assert [p["id"] for p in feed] == list(reversed(ids)), "новые сверху, только посты друга"
+    assert all(p["author_user_id"] == str(b_id) for p in feed)
+    assert own_id not in [p["id"] for p in feed], "свои посты в свою ленту не попадают"
+
+    feed_c = _feed(c_tok)
+    assert [p["id"] for p in feed_c] == list(reversed(ids)), "лента C содержит посты B"
+
+    page = _feed(a_tok, "?offset=1&limit=1")
+    assert [p["id"] for p in page] == [ids[1]], "offset/limit"
+    r = client.get("/post/feed?limit=0", headers=auth(a_tok))
+    assert r.status_code == 422, "limit=0 -> 422"
+
+
+def scenario_feed_invalidation():
+    s = uuid.uuid4().hex[:8]
+    a_id, a_tok = register(f"a_{s}")
+    b_id, b_tok = register(f"b_{s}")
+    c_id, c_tok = register(f"c_{s}")
+    assert client.put(f"/friend/add/{b_id}", headers=auth(a_tok)).status_code == 200
+    assert client.put(f"/friend/add/{c_id}", headers=auth(b_tok)).status_code == 200
+
+    p1 = _make_post(b_tok, "оригинал")
+    p2 = _make_post(b_tok, "второй")
+    assert {p["id"] for p in _feed(a_tok)} == {p1, p2}  # прогрев ленты A
+
+    # update: новый текст виден в ленте сразу
+    r = client.put("/post/update", json={"id": p1, "text": "изменено"}, headers=auth(b_tok))
+    assert r.status_code == 200
+    feed = _feed(a_tok)
+    texts = {p["id"]: p["text"] for p in feed}
+    assert texts[p1] == "изменено", "инвалидация тела поста после update"
+
+    # delete: пост исчезает из лент всех друзей
+    r = client.put(f"/post/delete/{p2}", headers=auth(b_tok))
+    assert r.status_code == 200
+    assert p2 not in {p["id"] for p in _feed(a_tok)}, "delete не инвалидировал ленту A"
+    assert p2 not in {p["id"] for p in _feed(c_tok)}, "delete не инвалидировал ленту C"
+
+    # unfriend: посты бывшего друга исчезают из моей ленты, у других остаются
+    r = client.put(f"/friend/delete/{b_id}", headers=auth(a_tok))
+    assert r.status_code == 200
+    assert _feed(a_tok) == [], "после unfriend лента A пуста"
+    assert p1 in {p["id"] for p in _feed(c_tok)}, "у C посты B остались"
+
+
+def scenario_cold_key():
+    """Fan-out в холодный ключ не создаёт частичную ленту (Review Focus #1)."""
+    from feed_cache import get_redis  # ленивый импорт: модуль появляется в Task 3
+
+    s = uuid.uuid4().hex[:8]
+    a_id, a_tok = register(f"a_{s}")
+    b_id, b_tok = register(f"b_{s}")
+    assert client.put(f"/friend/add/{b_id}", headers=auth(a_tok)).status_code == 200
+
+    p1 = _make_post(b_tok, "первый")
+    p2 = _make_post(b_tok, "второй")
+    assert len(_feed(a_tok)) == 2  # лента A прогрета
+
+    get_redis().flushdb()  # полный сброс кэша
+
+    p3 = _make_post(b_tok, "третий")
+    feed = _feed(a_tok)
+    assert [p["id"] for p in feed] == [p3, p2, p1], \
+        "холодная лента перестроена из БД целиком, а не частичным fan-out"
+
+
 SCENARIOS = [
     ("scenario_friends", scenario_friends),
     ("scenario_posts_crud", scenario_posts_crud),
     ("scenario_old_token", scenario_old_token),
+    ("scenario_feed_basic", scenario_feed_basic),
+    ("scenario_feed_invalidation", scenario_feed_invalidation),
+    ("scenario_cold_key", scenario_cold_key),
 ]
 
 

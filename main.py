@@ -8,6 +8,7 @@ from jose import jwt, JWTError
 import psycopg2.errors
 from database import get_db_connection, put_db_connection, _POOL_STATS
 from auth import get_password_hash, verify_password, create_access_token, SECRET_KEY, ALGORITHM
+import feed_cache
 
 
 app = FastAPI(title="Social Network Skeleton")
@@ -255,6 +256,10 @@ def add_friend(user_id: int, current_user_id: int = Depends(get_current_user_id)
             (current_user_id, user_id, user_id, current_user_id)
         )
         conn.commit()
+        # Инвалидация: последние 1000 постов нового друга — в мою ленту,
+        # мои — в ленту друга (только тёплые ключи, холодные перестроятся).
+        feed_cache.backfill_friend_feed(conn, current_user_id, user_id)
+        feed_cache.backfill_friend_feed(conn, user_id, current_user_id)
     finally:
         cursor.close()
         put_db_connection(conn)
@@ -272,6 +277,9 @@ def delete_friend(user_id: int, current_user_id: int = Depends(get_current_user_
             (current_user_id, user_id, user_id, current_user_id)
         )
         conn.commit()
+        # Инвалидация: посты бывшего друга убираем из обеих лент.
+        feed_cache.remove_friend_posts(conn, current_user_id, user_id)
+        feed_cache.remove_friend_posts(conn, user_id, current_user_id)
     finally:
         cursor.close()
         put_db_connection(conn)
@@ -301,7 +309,14 @@ def create_post(body: PostCreate, current_user_id: int = Depends(get_current_use
             "INSERT INTO posts (id, author_user_id, text) VALUES (%s, %s, %s) RETURNING seq",
             (post_id, current_user_id, body.text)
         )
+        seq = cursor.fetchone()['seq']
         conn.commit()
+        # Сначала коммит в БД, затем кэш: тело + fan-out в ленты друзей.
+        post = {"id": post_id, "text": body.text, "author_user_id": str(current_user_id)}
+        feed_cache.cache_post(post)
+        cursor.execute("SELECT friend_id FROM friends WHERE user_id = %s", (current_user_id,))
+        friend_ids = [r['friend_id'] for r in cursor.fetchall()]
+        feed_cache.fanout_post(post_id, seq, friend_ids)
     finally:
         cursor.close()
         put_db_connection(conn)
@@ -328,6 +343,8 @@ def update_post(body: PostUpdate, current_user_id: int = Depends(get_current_use
             raise HTTPException(status_code=403, detail="Можно редактировать только свои посты")
         cursor.execute("UPDATE posts SET text = %s WHERE id = %s", (body.text, body.id))
         conn.commit()
+        # Инвалидация тела: лента не трогается (id и score те же).
+        feed_cache.cache_post({"id": body.id, "text": body.text, "author_user_id": str(author)})
     finally:
         cursor.close()
         put_db_connection(conn)
@@ -345,6 +362,11 @@ def delete_post(post_id: str, current_user_id: int = Depends(get_current_user_id
             raise HTTPException(status_code=403, detail="Можно удалять только свои посты")
         cursor.execute("DELETE FROM posts WHERE id = %s", (post_id,))
         conn.commit()
+        # Инвалидация: тело + удаление поста из лент всех друзей автора.
+        feed_cache.delete_cached_post(post_id)
+        cursor.execute("SELECT friend_id FROM friends WHERE user_id = %s", (author,))
+        friend_ids = [r['friend_id'] for r in cursor.fetchall()]
+        feed_cache.remove_post_from_feeds(post_id, friend_ids)
     finally:
         cursor.close()
         put_db_connection(conn)
@@ -354,6 +376,9 @@ def delete_post(post_id: str, current_user_id: int = Depends(get_current_user_id
 @app.get("/post/get/{post_id}", response_model=Post)
 def get_post(post_id: str, current_user_id: int = Depends(get_current_user_id)):
     _valid_post_id(post_id)
+    cached = feed_cache.get_cached_post(post_id)
+    if cached:
+        return Post(**cached)
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -367,7 +392,25 @@ def get_post(post_id: str, current_user_id: int = Depends(get_current_user_id)):
         put_db_connection(conn)
     if not row:
         raise HTTPException(status_code=404, detail="Post not found")
-    return Post(id=row['id'], text=row['text'], author_user_id=str(row['author_user_id']))
+    post = {"id": row['id'], "text": row['text'], "author_user_id": str(row['author_user_id'])}
+    feed_cache.cache_post(post)
+    return Post(**post)
+
+
+@app.get("/post/feed", response_model=list[Post])
+def post_feed(
+    offset: int = Query(0, ge=0),
+    limit: int = Query(10, ge=1, le=1000),
+    current_user_id: int = Depends(get_current_user_id),
+):
+    """Лента постов друзей (последние 1000) — из Redis-кэша.
+    При промахе ключа лента лениво перестраивается из БД,
+    при недоступном Redis — SQL-fallback."""
+    conn = get_db_connection()
+    try:
+        return feed_cache.get_feed(conn, current_user_id, offset, limit)
+    finally:
+        put_db_connection(conn)
 
 
 if __name__ == "__main__":
