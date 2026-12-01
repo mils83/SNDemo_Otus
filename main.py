@@ -3,6 +3,7 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel
 from datetime import date
 from typing import Optional, Union
+from uuid import uuid4, UUID
 from jose import jwt, JWTError
 import psycopg2.errors
 from database import get_db_connection, put_db_connection, _POOL_STATS
@@ -131,7 +132,7 @@ def login(form_data: OAuth2PasswordRequestForm = Depends()):
             headers={"WWW-Authenticate": "Bearer"},
         )
     
-    access_token = create_access_token(data={"sub": form_data.username})
+    access_token = create_access_token(data={"sub": form_data.username, "uid": db_user['id']})
     return {"access_token": access_token, "token_type": "bearer"}
 
 @app.get("/user/get/{user_id}", response_model=UserResponse)
@@ -190,6 +191,184 @@ def search_users(
             interests=r['interests'], city=r['city'],
         ) for r in rows
     ]
+
+# ----------------------------------------------------------------------------
+# ДЗ «Лента постов от друзей»: друзья и CRUD постов.
+# Авторизация — существующий Bearer JWT; id пользователя берётся из claim uid
+# (добавлен в /login), для старых токенов без uid — fallback username -> id.
+# ----------------------------------------------------------------------------
+
+def get_current_user_id(token: str = Depends(oauth2_scheme)) -> int:
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    except JWTError:
+        raise credentials_exception
+    uid = payload.get("uid")
+    if uid is not None:
+        return int(uid)
+    username = payload.get("sub")
+    if username is None:
+        raise credentials_exception
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id FROM users WHERE username = %s", (username,))
+        row = cursor.fetchone()
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    if not row:
+        raise credentials_exception
+    return row['id']
+
+
+def _valid_post_id(post_id: str) -> str:
+    """Битый UUID трактуем как отсутствующий пост (404), а не 500 от БД."""
+    try:
+        UUID(post_id)
+    except (ValueError, AttributeError, TypeError):
+        raise HTTPException(status_code=404, detail="Post not found")
+    return post_id
+
+
+@app.put("/friend/add/{user_id}")
+@app.put("/friend/set/{user_id}")
+def add_friend(user_id: int, current_user_id: int = Depends(get_current_user_id)):
+    """Дружба симметричная: две строки (A->B и B->A). /friend/set — алиас
+    из актуальной спеки Otus, обработчик общий."""
+    if user_id == current_user_id:
+        raise HTTPException(status_code=400, detail="Нельзя добавить в друзья самого себя")
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id FROM users WHERE id = %s", (user_id,))
+        if not cursor.fetchone():
+            raise HTTPException(status_code=404, detail="User not found")
+        cursor.execute(
+            "INSERT INTO friends (user_id, friend_id) VALUES (%s, %s), (%s, %s) "
+            "ON CONFLICT DO NOTHING",
+            (current_user_id, user_id, user_id, current_user_id)
+        )
+        conn.commit()
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    return {"message": "Пользователь успешно указал своего друга"}
+
+
+@app.put("/friend/delete/{user_id}")
+def delete_friend(user_id: int, current_user_id: int = Depends(get_current_user_id)):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "DELETE FROM friends "
+            "WHERE (user_id = %s AND friend_id = %s) OR (user_id = %s AND friend_id = %s)",
+            (current_user_id, user_id, user_id, current_user_id)
+        )
+        conn.commit()
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    return {"message": "Пользователь успешно удалил из друзей пользователя"}
+
+
+class PostCreate(BaseModel):
+    text: str
+
+class PostUpdate(BaseModel):
+    id: str
+    text: str
+
+class Post(BaseModel):
+    id: str
+    text: str
+    author_user_id: str
+
+
+@app.post("/post/create")
+def create_post(body: PostCreate, current_user_id: int = Depends(get_current_user_id)):
+    post_id = str(uuid4())
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "INSERT INTO posts (id, author_user_id, text) VALUES (%s, %s, %s) RETURNING seq",
+            (post_id, current_user_id, body.text)
+        )
+        conn.commit()
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    # По спеке Otus ответ — PostId, т.е. JSON-строка с идентификатором.
+    return post_id
+
+
+def _get_post_author(cursor, post_id: str) -> int:
+    cursor.execute("SELECT author_user_id FROM posts WHERE id = %s", (post_id,))
+    row = cursor.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return row['author_user_id']
+
+
+@app.put("/post/update")
+def update_post(body: PostUpdate, current_user_id: int = Depends(get_current_user_id)):
+    _valid_post_id(body.id)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        author = _get_post_author(cursor, body.id)
+        if author != current_user_id:
+            raise HTTPException(status_code=403, detail="Можно редактировать только свои посты")
+        cursor.execute("UPDATE posts SET text = %s WHERE id = %s", (body.text, body.id))
+        conn.commit()
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    return {"message": "Успешно изменен пост"}
+
+
+@app.put("/post/delete/{post_id}")
+def delete_post(post_id: str, current_user_id: int = Depends(get_current_user_id)):
+    _valid_post_id(post_id)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        author = _get_post_author(cursor, post_id)
+        if author != current_user_id:
+            raise HTTPException(status_code=403, detail="Можно удалять только свои посты")
+        cursor.execute("DELETE FROM posts WHERE id = %s", (post_id,))
+        conn.commit()
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    return {"message": "Успешно удален пост"}
+
+
+@app.get("/post/get/{post_id}", response_model=Post)
+def get_post(post_id: str, current_user_id: int = Depends(get_current_user_id)):
+    _valid_post_id(post_id)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT id::text, text, author_user_id FROM posts WHERE id = %s",
+            (post_id,)
+        )
+        row = cursor.fetchone()
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    if not row:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return Post(id=row['id'], text=row['text'], author_user_id=str(row['author_user_id']))
+
 
 if __name__ == "__main__":
     import uvicorn
