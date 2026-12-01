@@ -12,9 +12,11 @@ import argparse
 import os
 import sys
 
+import redis
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from database import get_db_connection, put_db_connection
-from feed_cache import rebuild_feed
+from feed_cache import get_redis, rebuild_feed
 
 BATCH = 500
 
@@ -24,6 +26,13 @@ def main():
     parser.add_argument("--user-id", type=int, default=None,
                         help="перестроить ленту одного пользователя")
     args = parser.parse_args()
+
+    # Строго: при недоступном Redis перестройка невозможна — не сообщаем
+    # ложный успех (rebuild_feed подавляет RedisError как best-effort).
+    try:
+        get_redis().ping()
+    except redis.RedisError:
+        sys.exit("Redis недоступен — перестройка кэшей невозможна")
 
     conn = get_db_connection()
     total = 0

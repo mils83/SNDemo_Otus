@@ -100,6 +100,22 @@ docker compose exec app python scripts/rebuild_feeds.py --user-id 42
 (ленивая перестройка), тела постов снова в кэше; после `rebuild_feeds.py`
 `ZCARD feed:{id}` равен числу постов друзей (≤1000).
 
+Redis запускается **без persistence** (`--save "" --appendonly no`): кэш
+эфемерный по построению. Рестарт Redis даёт холодный кэш, и ленты
+перестраиваются из БД лениво — поэтому устаревшие «тёплые» ключи после
+простоя (когда fan-out не мог писать) не возвращаются. `rebuild_feeds.py`
+перед работой проверяет `PING` и завершается с кодом 1, если Redis недоступен
+(без ложного «перестроено»).
+
+### Миграция существующей БД
+
+`init.sql` выполняется PostgreSQL только при инициализации свежего volume.
+Для базы от предыдущих ДЗ есть идемпотентный `scripts/feed_schema.sql`:
+
+```bash
+docker compose exec -T db psql -U postgres -d social_network < scripts/feed_schema.sql
+```
+
 ## 6. Тестовые данные
 
 ```bash
@@ -120,8 +136,11 @@ docker compose exec app python scripts/generate_posts.py --users 1000 --friends 
 
 ## 7. Верификация
 
-`scripts/verify_feed.py` — 9 сквозных сценариев (регистрация, друзья, CRUD
-постов, лента, инвалидация, холодный ключ, перестройка, лимит 1000):
+`scripts/verify_feed.py` — 13 сквозных сценариев (регистрация, друзья, CRUD
+постов, лента, инвалидация, холодный ключ, перестройка, лимит 1000,
+альтернативные формы UUID, граница 1000 в SQL-fallback, удаление и unfriend
+на полной ленте). Скрипт делает `FLUSHDB` — предназначен только для
+тестового контура:
 
 ```bash
 docker compose exec app python scripts/verify_feed.py
@@ -137,13 +156,20 @@ PASS scenario_cold_key
 PASS scenario_lazy_rebuild
 PASS scenario_rebuild_script
 PASS scenario_feed_cap
-итого: 9/9 PASS
+PASS scenario_uuid_forms
+PASS scenario_sql_cap
+PASS scenario_delete_full_feed
+PASS scenario_unfriend_full_feed
+итого: 13/13 PASS
 ```
 
 Ключевые проверки: новые посты друга видны в ленте сразу; update меняет текст
 в ленте; delete и unfriend убирают посты; после FLUSHDB лента перестраивается
 целиком (не частичным fan-out); при 1050 постах друга в ленте ровно 1000
-самых свежих, `offset=1000` → пустой ответ.
+самых свежих, `offset=1000` → пустой ответ; альтернативные записи UUID
+(uppercase, без дефисов) нормализуются и инвалидация работает по каноническому
+ключу; SQL-fallback соблюдает ту же границу 1000; после delete/unfriend на
+полной ленте в неё поднимается следующий по друзьям из БД.
 
 ## 8. Деградация при недоступном Redis
 
@@ -152,7 +178,9 @@ PASS scenario_feed_cap
 - запись поста/друга проходит (200), кэш-операции логируются и не роняют запрос;
 - лента отдаётся SQL-fallback'ом (`posts JOIN friends`), проверено отдельным
   сценарием: пост создан, `GET /post/feed` → 200 с корректными данными;
-- после возврата Redis ленты перестраиваются лениво или скриптом.
+- после возврата Redis кэш холодный (без persistence), ленты перестраиваются
+  лениво из БД — проверен полный цикл: прогрев → stop redis → create/update
+  во время простоя → start redis → лента содержит новый пост и новый текст.
 
 ## 9. Замер: кэш vs SQL
 

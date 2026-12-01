@@ -229,12 +229,13 @@ def get_current_user_id(token: str = Depends(oauth2_scheme)) -> int:
 
 
 def _valid_post_id(post_id: str) -> str:
-    """Битый UUID трактуем как отсутствующий пост (404), а не 500 от БД."""
+    """Битый UUID трактуем как отсутствующий пост (404), а не 500 от БД.
+    Возвращает КАНОНИЧЕСКУЮ форму: PostgreSQL принимает uppercase/без
+    дефисов как тот же uuid, но ключи Redis должны совпадать с лентой."""
     try:
-        UUID(post_id)
+        return str(UUID(post_id))
     except (ValueError, AttributeError, TypeError):
         raise HTTPException(status_code=404, detail="Post not found")
-    return post_id
 
 
 @app.put("/friend/add/{user_id}")
@@ -334,7 +335,7 @@ def _get_post_author(cursor, post_id: str) -> int:
 
 @app.put("/post/update")
 def update_post(body: PostUpdate, current_user_id: int = Depends(get_current_user_id)):
-    _valid_post_id(body.id)
+    body.id = _valid_post_id(body.id)
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -353,7 +354,7 @@ def update_post(body: PostUpdate, current_user_id: int = Depends(get_current_use
 
 @app.put("/post/delete/{post_id}")
 def delete_post(post_id: str, current_user_id: int = Depends(get_current_user_id)):
-    _valid_post_id(post_id)
+    post_id = _valid_post_id(post_id)
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -366,7 +367,7 @@ def delete_post(post_id: str, current_user_id: int = Depends(get_current_user_id
         feed_cache.delete_cached_post(post_id)
         cursor.execute("SELECT friend_id FROM friends WHERE user_id = %s", (author,))
         friend_ids = [r['friend_id'] for r in cursor.fetchall()]
-        feed_cache.remove_post_from_feeds(post_id, friend_ids)
+        feed_cache.remove_post_from_feeds(conn, post_id, friend_ids)
     finally:
         cursor.close()
         put_db_connection(conn)
@@ -375,7 +376,7 @@ def delete_post(post_id: str, current_user_id: int = Depends(get_current_user_id
 
 @app.get("/post/get/{post_id}", response_model=Post)
 def get_post(post_id: str, current_user_id: int = Depends(get_current_user_id)):
-    _valid_post_id(post_id)
+    post_id = _valid_post_id(post_id)
     cached = feed_cache.get_cached_post(post_id)
     if cached:
         return Post(**cached)

@@ -19,6 +19,10 @@ services:
   redis:
     image: redis:7-alpine
     container_name: social_redis
+    # Кэш эфемерный: без persistence рестарт контейнера даёт холодный кэш,
+    # ленты лениво перестраиваются из БД. Иначе после рестарта вернулись бы
+    # устаревшие «тёплые» ключи, пропущенные fan-out'ом во время простоя.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
       - "6379:6379"
 

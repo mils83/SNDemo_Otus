@@ -84,7 +84,9 @@ docker compose exec app python scripts/generate_posts.py --users 1000 --friends 
 # перестройка кэшей лент из БД
 docker compose exec app python scripts/rebuild_feeds.py [--user-id N]
 
-# сквозная верификация (9 сценариев: инвалидация, холодный ключ, лимит 1000)
+# сквозная верификация (13 сценариев: инвалидация, холодный ключ, лимит 1000,
+# формы UUID, граница 1000 в SQL-fallback, удаление на полной ленте).
+# ВНИМАНИЕ: скрипт очищает Redis (FLUSHDB) — только для тестового контура.
 docker compose exec app python scripts/verify_feed.py
 
 # замер «лента из кэша vs SQL»
@@ -96,6 +98,16 @@ docker compose exec app python scripts/measure_feed.py --requests 200
 `PUT /friend/delete/{user_id}`, `POST /post/create`, `PUT /post/update`,
 `PUT /post/delete/{id}`, `GET /post/get/{id}`,
 `GET /post/feed?offset=0&limit=10`.
+
+`init.sql` создаёт таблицы `friends`/`posts` только на свежем volume. Если база
+осталась от предыдущих ДЗ, примените идемпотентную миграцию:
+
+```bash
+docker compose exec -T db psql -U postgres -d social_network < scripts/feed_schema.sql
+```
+
+Redis работает без persistence — рестарт контейнера даёт холодный кэш, ленты
+перестраиваются из БД лениво (или скриптом `rebuild_feeds.py`).
 
 При запуске приложения вне Docker (`python main.py`) нужны доступные
 PostgreSQL и Redis; по умолчанию используются `localhost:5432` и
