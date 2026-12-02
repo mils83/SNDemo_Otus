@@ -67,16 +67,16 @@
     {
       "id": 4,
       "type": "timeseries",
-      "title": "Лаг репликации (replay lag, s) — виден при переносе шардов",
+      "title": "Лаг репликации (байты отставания) — виден при переносе шардов",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
-          "expr": "pg_stat_replication_replay_lag{node=~\"$node\"}",
+          "expr": "pg_stat_replication_pg_wal_lsn_diff{node=~\"$node\"}",
           "legendFormat": "{{node}} {{application_name}}"
         }
       ],
-      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] }
+      "fieldConfig": { "defaults": { "unit": "bytes" }, "overrides": [] }
     }
   ]
 }
