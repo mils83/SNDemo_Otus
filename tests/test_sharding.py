@@ -6,13 +6,23 @@ from dialogs import dialog_id
 
 
 def test_shards_spread_over_workers(db):
-    """Шарды распределены по всем активным воркерам, размещение выровнено."""
+    """Все шарды на активных primary-воркерах, размещение выровнено.
+
+    Покрытие *всех* воркеров — это состояние после ребаланса, а не статический
+    инвариант: только что добавленный воркер законно пуст до переноса шардов.
+    Покрытие проверяет scripts/reshard_demo.py (shards_on_all_active_workers).
+    """
     with db.cursor() as cur:
         cur.execute("""SELECT count(*) AS c FROM pg_dist_shard
                        WHERE logicalrelid = 'messages'::regclass""")
         assert cur.fetchone()["c"] == 8
-        cur.execute("SELECT count(*) AS c FROM pg_dist_node WHERE isactive")
-        active = cur.fetchone()["c"]
+        # Именно воркеры (primary + shouldhaveshards), а не любые активные узлы:
+        # координатор тоже может быть active, но шардов не держит.
+        cur.execute(
+            "SELECT nodename FROM pg_dist_node "
+            "WHERE isactive AND noderole = 'primary' AND shouldhaveshards"
+        )
+        active = {r["nodename"] for r in cur.fetchall()}
         # узлы различаются nodename (nodeport у всех воркеров 5432)
         cur.execute("""SELECT p.nodename, count(*) AS c
                        FROM pg_dist_shard_placement p
@@ -20,11 +30,15 @@ def test_shards_spread_over_workers(db):
                        WHERE s.logicalrelid = 'messages'::regclass
                        GROUP BY p.nodename""")
         per_node = {r["nodename"]: r["c"] for r in cur.fetchall()}
-    assert len(per_node) == active, per_node
+    assert set(per_node) <= active, per_node
+    assert sum(per_node.values()) == 8, per_node
+    if len(active) >= 2:
+        assert len(per_node) >= 2, per_node
     assert max(per_node.values()) - min(per_node.values()) <= 1, per_node
 
 
 def test_single_shard_routing(db):
+    """И INSERT, и SELECT по dialog_id должны идти ровно в один шард."""
     with db.cursor() as cur:
         for sql in (
             "INSERT INTO messages (dialog_id, sender_id, recipient_id, text) "
@@ -39,7 +53,7 @@ def test_single_shard_routing(db):
 
 
 def test_lady_gaga_spreads_over_shards(client, users, db):
-    """Сверхактивный отправитель: его записи обязаны лежать в >1 шарде."""
+    """Сверхактивный отправитель: записи расходятся минимум по 4 из 8 шардов."""
     a = users["A"]
     recipients = []
     for i in range(20):
@@ -64,4 +78,4 @@ def test_lady_gaga_spreads_over_shards(client, users, db):
         cur.execute("DELETE FROM messages WHERE sender_id = %s AND text LIKE 'lady-gaga-%%'",
                     (a["id"],))
     db.commit()
-    assert len(shards) > 1, f"все записи горячего пользователя в одном шарде: {shards}"
+    assert len(shards) >= 4, f"горячий пользователь попал в <4 шардов: {shards}"

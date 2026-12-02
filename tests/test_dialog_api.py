@@ -20,7 +20,8 @@ def test_send_list_both_directions(client, users):
 
 
 def test_empty_dialog(client, users):
-    r = client.get(f"/dialog/{users['C']['id']}/list", headers=auth(users["A"]["token"]))
+    # D не участвует в других сценариях: тест не зависит от порядка запуска.
+    r = client.get(f"/dialog/{users['D']['id']}/list", headers=auth(users["A"]["token"]))
     assert r.status_code == 200 and r.json() == []
 
 

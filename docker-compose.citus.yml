@@ -154,8 +154,10 @@ services:
       worker2:
         condition: service_healthy
 
-  # Жизненный цикл вместе с worker3 (профиль scale): без воркера exporter
-  # не нужен, а при monitoring-only дал бы вечно down-таргет в Prometheus.
+  # Жизненный цикл вместе с worker3 (профиль scale). Target exporter-worker3
+  # всегда присутствует в prometheus.yml, поэтому при monitoring-only он
+  # ожидаемо down (воркера нет); профиль scale поднимает воркер и exporter
+  # вместе.
   exporter-worker3:
     image: prometheuscommunity/postgres-exporter:v0.17.1
     container_name: social_citus_exporter_worker3
@@ -167,7 +169,7 @@ services:
         condition: service_healthy
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.16.0
     container_name: social_citus_prometheus
     profiles: [monitoring]
     ports:
@@ -183,7 +185,7 @@ services:
       - exporter-worker2
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.3.2
     container_name: social_citus_grafana
     profiles: [monitoring]
     ports:

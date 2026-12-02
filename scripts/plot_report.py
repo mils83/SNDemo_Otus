@@ -2,15 +2,17 @@
 
 PNG:
 - load_timeline.png — RPS (send+list) и p95 латентности по секундам,
-  окно ребаланса заштриховано (--rebalance-start/--rebalance-end, ISO);
+  окно ребаланса заштриховано (--rebalance-start/--rebalance-end в ISO или
+  --summary scripts/data/reshard_summary.json, откуда окно читается);
 - shards_before_after.png — шардов и байт на воркер до/после решардинга
   (снимки cluster_stats.py);
 - lady_gaga.png (при --lady-json) — сообщения горячего пользователя по шардам;
-  JSON: объект {"<shardid>": <count>, ...}.
+  JSON: объект {"<shardid>": <count>, ...} (scripts/lady_gaga_stats.py).
 
-Запуск: python scripts/plot_report.py --load scripts/data/load.csv \
+Запуск: python scripts/plot_report.py --load scripts/data/reshard_load.csv \
+    --summary scripts/data/reshard_summary.json \
     --before scripts/data/stats_before.json --after scripts/data/stats_after.json \
-    --outdir docs/reports/img/
+    --lady-json scripts/data/lady_gaga.json --outdir scripts/data/img/
 """
 import argparse
 import csv
@@ -39,7 +41,7 @@ def _per_node(snapshot: dict) -> dict:
     for s in snapshot["shards"]:
         node = agg.setdefault(s["nodename"], {"shards": 0, "bytes": 0})
         node["shards"] += 1
-        node["bytes"] += int(s["shard_size"])
+        node["bytes"] += int(s.get("shard_size") or 0)
     return agg
 
 
@@ -58,11 +60,18 @@ def plot_timeline(load: str, outdir: Path, rb_start: str | None, rb_end: str | N
         ax1.axvspan(max(0, a), min(len(xs) - 1, b), color="orange", alpha=0.25,
                     label="окно ребаланса")
     if any(errors):
-        ax1.scatter(xs, [r if e else None for r, e in zip(rps, errors)],
+        err_points = [(x, r) for x, r, e in zip(xs, rps, errors) if e]
+        ax1.scatter([p[0] for p in err_points], [p[1] for p in err_points],
                     color="black", marker="x", label="ошибки")
     lines = ax1.get_lines() + ax2.get_lines()
     ax1.legend(lines, [l.get_label() for l in lines], loc="upper left")
-    ax1.set_title("Нагрузка на диалоги во время решардинга")
+    # list возвращает весь диалог, поэтому по мере роста переписки p95 растёт,
+    # а RPS падает — это свойство данной нагрузки, а не эффект решардинга.
+    ax1.set_title(
+        "Нагрузка на диалоги во время решардинга\n"
+        "дрейф RPS/p95 — рост диалога в list (свойство нагрузки), не решардинг",
+        fontsize=10,
+    )
     fig.tight_layout()
     fig.savefig(outdir / "load_timeline.png", dpi=130)
     plt.close(fig)
@@ -117,13 +126,20 @@ def main():
     parser.add_argument("--after", required=True)
     parser.add_argument("--rebalance-start")
     parser.add_argument("--rebalance-end")
+    parser.add_argument("--summary", help="reshard_summary.json: взять окно ребаланса оттуда")
     parser.add_argument("--lady-json")
     parser.add_argument("--outdir", required=True)
     args = parser.parse_args()
 
+    rb_start, rb_end = args.rebalance_start, args.rebalance_end
+    if args.summary:
+        summary = json.loads(Path(args.summary).read_text(encoding="utf-8"))
+        rb_start = rb_start or summary.get("rebalance_start")
+        rb_end = rb_end or summary.get("rebalance_end")
+
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
-    plot_timeline(args.load, outdir, args.rebalance_start, args.rebalance_end)
+    plot_timeline(args.load, outdir, rb_start, rb_end)
     plot_shards(args.before, args.after, outdir)
     if args.lady_json:
         plot_lady(args.lady_json, outdir)

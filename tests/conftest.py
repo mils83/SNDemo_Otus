@@ -17,10 +17,10 @@ PASSWORD = "testpass123"
 
 @pytest.fixture(scope="session")
 def users():
-    """Регистрация A/B/C + логины; username уникален на каждый прогон."""
+    """Регистрация A/B/C/D + логины; username уникален на каждый прогон."""
     result = {}
     with httpx.Client(base_url=BASE_URL, timeout=30) as client:
-        for name in ("A", "B", "C"):
+        for name in ("A", "B", "C", "D"):
             username = f"dialogtest_{uuid4().hex}"
             r = client.post("/user/register", json={
                 "username": username, "password": PASSWORD,

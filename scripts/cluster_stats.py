@@ -38,13 +38,15 @@ def snapshot(conn) -> dict:
             "WHERE table_name = 'messages'::regclass ORDER BY shardid"
         )
         shards = cur.fetchall()
-        # citus_rebalance_progress() появляется только на время ребаланса.
-        cur.execute("SELECT to_regprocedure('citus_rebalance_progress()') AS f")
-        if cur.fetchone()["f"] is not None:
-            cur.execute("SELECT * FROM citus_rebalance_progress()")
-            rebalance = cur.fetchall()
-        else:
-            rebalance = []
+        # В Citus 14 функция прогресса называется get_rebalance_progress();
+        # citus_rebalance_progress() оставлен как fallback для старых версий.
+        rebalance = []
+        for func in ("get_rebalance_progress()", "citus_rebalance_progress()"):
+            cur.execute("SELECT to_regprocedure(%s) AS f", (func,))
+            if cur.fetchone()["f"] is not None:
+                cur.execute(f"SELECT * FROM {func}")
+                rebalance = cur.fetchall()
+                break
     return {"nodes": nodes, "shards": shards, "rebalance": rebalance}
 
 

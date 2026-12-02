@@ -2,11 +2,12 @@
 
 Сценарий (критерий зачёта ДЗ): снимок before -> регистрация worker3 (если нет)
 -> старт нагрузки (dialog_load.run_load в потоке) -> citus_rebalance_start()
--> poll citus_rebalance_progress() до завершения -> снимок after -> ассерты:
+-> poll pg_dist_background_job.state до терминального статуса -> снимок after
+-> ассерты:
   * ноль ошибок send/list за всё окно нагрузки;
   * count(messages) after >= before + отправленные (данные не терялись);
   * шарды распределены по всем активным воркерам, макс-мин размещения <= 1;
-  * max(id) продолжает расти после переноса шардов (BIGSERIAL не сломался).
+  * max(id) растёт после переноса шардов (записи в новые размещения проходят).
 
 Пишет summary JSON (окна ребаланса ISO, counts, размещение, ошибки) и снимки
 before/after для plot_report.py. worker3 должен быть поднят compose-профилем
@@ -76,21 +77,38 @@ def main():
 
     cur.execute("SELECT 1 FROM pg_dist_node WHERE nodename = 'worker3'")
     if not cur.fetchone():
-        cur.execute("SELECT citus_add_node('worker3', 5432)")
+        try:
+            cur.execute("SELECT citus_add_node('worker3', 5432)")
+        except psycopg2.OperationalError as exc:
+            raise SystemExit(
+                "FAIL: worker3 недоступен — поднимите стенд с --profile scale "
+                f"({exc})"
+            ) from exc
         print("worker3 registered")
 
-    result = {}
-    load = threading.Thread(
-        target=lambda: result.update(
-            dialog_load.run_load(args.seconds, args.pairs, args.load_csv)),
-        daemon=True,
-    )
+    result = {
+        "total_send": 0,
+        "total_list": 0,
+        "errors_send": 0,
+        "errors_list": 0,
+    }
+    load_error = {}
+
+    def run_load_thread():
+        try:
+            result.update(dialog_load.run_load(args.seconds, args.pairs, args.load_csv))
+        except Exception as exc:  # noqa: BLE001 — сообщим понятной ошибкой ниже
+            load_error["error"] = repr(exc)
+
+    load = threading.Thread(target=run_load_thread, daemon=True)
     load.start()
     time.sleep(5)  # нагрузка разогналась до старта ребаланса
 
     rb_start = _now()
     cur.execute("SELECT citus_rebalance_start() AS job_id")
     job_id = cur.fetchone()["job_id"]
+    if job_id is None:
+        raise SystemExit("FAIL: citus_rebalance_start() вернул NULL — нечего ребалансить")
     print("rebalance started:", rb_start, "job:", job_id)
     # citus_rebalance_start асинхронный: ждём терминального статуса job'а
     # (pg_dist_background_job), а не появления/исчезновения progress-функции.
@@ -108,15 +126,28 @@ def main():
     if status not in ("finished", "done"):
         raise SystemExit(f"FAIL: rebalance job state={status}")
     rb_end = _now()
-    print("rebalance finished:", rb_end)
+    # Снимок max(id) сразу после ребаланса: он должен вырасти до конца нагрузки,
+    # иначе проверка «sequence продолжает расти» была бы вакуумной (до/после
+    # старта нагрузки id растёт при любом успешном send).
+    cur.execute("SELECT coalesce(max(id), 0) AS m FROM messages")
+    maxid_at_rebalance_end = cur.fetchone()["m"]
+    print("rebalance finished:", rb_end, "max_id:", maxid_at_rebalance_end)
 
     load.join(timeout=args.seconds + 60)
+    if load.is_alive():
+        raise SystemExit("FAIL: поток нагрузки не завершился после остановки")
+    if load_error:
+        raise SystemExit(f"FAIL: нагрузка упала: {load_error['error']}")
     after = _save_snapshot(conn, "after", args.after)
     cur.execute("SELECT count(*) AS c, coalesce(max(id), 0) AS m FROM messages")
     row = cur.fetchone()
     count_after, maxid_after = row["c"], row["m"]
-    cur.execute("SELECT count(*) AS c FROM pg_dist_node WHERE isactive")
-    active_nodes = cur.fetchone()["c"]
+    cur.execute(
+        "SELECT nodename FROM pg_dist_node "
+        "WHERE isactive AND noderole = 'primary' AND shouldhaveshards "
+        "ORDER BY nodename"
+    )
+    active_workers = [r["nodename"] for r in cur.fetchall()]
     conn.close()
 
     errors = result["errors_send"] + result["errors_list"]
@@ -124,9 +155,14 @@ def main():
     checks = {
         "zero_errors_under_load": errors == 0,
         "no_data_loss": count_after >= count_before + result["total_send"],
-        "shards_on_all_active_workers": len(placement_after) == active_nodes,
-        "balanced_placement": max(placement_after.values()) - min(placement_after.values()) <= 1,
-        "sequence_continues": maxid_after > maxid_before,
+        "shards_on_all_active_workers": (
+            bool(placement_after) and set(placement_after) == set(active_workers)
+        ),
+        "balanced_placement": (
+            bool(placement_after)
+            and max(placement_after.values()) - min(placement_after.values()) <= 1
+        ),
+        "sequence_continues": maxid_after > maxid_at_rebalance_end,
     }
     summary = {
         "rebalance_start": rb_start,
@@ -138,8 +174,10 @@ def main():
         "errors_send": result["errors_send"],
         "errors_list": result["errors_list"],
         "max_id_before": maxid_before,
+        "max_id_at_rebalance_end": maxid_at_rebalance_end,
         "max_id_after": maxid_after,
-        "active_nodes": active_nodes,
+        "active_nodes": len(active_workers),
+        "active_workers": active_workers,
         "placement_before": placement_before,
         "placement_after": placement_after,
         "load_csv": args.load_csv,

@@ -33,6 +33,8 @@ def _percentile(values: list, q: float) -> float:
 
 def run_load(seconds: int, pairs: int, out: str, base_url: str = BASE_URL) -> dict:
     """Гонять нагрузку seconds секунд; писать per-second CSV; вернуть сводку."""
+    if seconds < 1 or pairs < 1:
+        raise ValueError("seconds и pairs должны быть >= 1")
     stop = threading.Event()
     lock = threading.Lock()
     buckets = {}  # second_index -> list[(kind, latency_ms, ok)]
@@ -96,10 +98,9 @@ def run_load(seconds: int, pairs: int, out: str, base_url: str = BASE_URL) -> di
         writer = csv.writer(f)
         writer.writerow(["ts", "rps_send", "rps_list", "p50_ms", "p95_ms",
                          "errors_send", "errors_list"])
-        for sec in range(seconds):
-            time.sleep(1)
-            with lock:
-                events = buckets.pop(sec, [])
+
+        def flush(sec: int, events: list):
+            """Записать строку за секунду и учесть её в итогах."""
             sends = [e for e in events if e[0] == "send"]
             lists = [e for e in events if e[0] == "list"]
             lat = [e[1] for e in events]
@@ -114,9 +115,34 @@ def run_load(seconds: int, pairs: int, out: str, base_url: str = BASE_URL) -> di
                              round(_percentile(lat, 0.50), 2),
                              round(_percentile(lat, 0.95), 2), es, el])
             f.flush()
-    stop.set()
-    for t in threads:
-        t.join(timeout=35)
+
+        last_events = []
+        for sec in range(seconds):
+            # Абсолютный дедлайн секунды: запись CSV не должна сдвигать
+            # границы окон, иначе за 120 итераций накапливается дрейф и
+            # последняя строка забирает лишние события.
+            delay = start + sec + 1 - time.time()
+            if delay > 0:
+                time.sleep(delay)
+            with lock:
+                events = buckets.pop(sec, [])
+            if sec < seconds - 1:
+                flush(sec, events)
+            else:
+                # Последнюю секунду придержим: к ней же добавим остаток,
+                # записанный до остановки потоков, чтобы не появлялась
+                # отдельная «неполная» строка с ложным падением RPS.
+                last_events = events
+        # Останавливаем потоки и добираем остаток: неполная последняя секунда
+        # (и всё, что успело записаться до остановки) не должна теряться —
+        # иначе total_send/errors расходятся с фактическими запросами.
+        stop.set()
+        for t in threads:
+            t.join(timeout=35)
+        with lock:
+            for key in sorted(buckets):
+                last_events.extend(buckets.pop(key))
+        flush(seconds - 1, last_events)
 
     summary = {
         "seconds": seconds,

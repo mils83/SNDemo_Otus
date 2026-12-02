@@ -449,6 +449,11 @@ def dialog_send(
             (dialogs.dialog_id(current_user_id, user_id), current_user_id, user_id, body.text),
         )
         conn.commit()
+    except Exception:
+        # 404/ошибка вставки: не возвращаем в пул соединение с открытой
+        # транзакцией (иначе следующий запрос увидит её состояние).
+        conn.rollback()
+        raise
     finally:
         cursor.close()
         put_db_connection(conn)
@@ -470,6 +475,9 @@ def dialog_list(user_id: int, current_user_id: int = Depends(get_current_user_id
             (dialogs.dialog_id(current_user_id, user_id),),
         )
         rows = cursor.fetchall()
+    except Exception:
+        conn.rollback()
+        raise
     finally:
         cursor.close()
         put_db_connection(conn)
