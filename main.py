@@ -9,6 +9,7 @@ import psycopg2.errors
 from database import get_db_connection, put_db_connection, _POOL_STATS
 from auth import get_password_hash, verify_password, create_access_token, SECRET_KEY, ALGORITHM
 import feed_cache
+import dialogs
 
 
 app = FastAPI(title="Social Network Skeleton")
@@ -412,6 +413,68 @@ def post_feed(
         return feed_cache.get_feed(conn, current_user_id, offset, limit)
     finally:
         put_db_connection(conn)
+
+
+# ----------------------------------------------------------------------------
+# ДЗ «Масштабируемая подсистема диалогов»: send/list по спеке Otus.
+# Таблица messages распределена в Citus по dialog_id (отсортированная пара),
+# поэтому оба запроса — single-shard router. Отправитель/владелец диалога —
+# текущий пользователь из токена (get_current_user_id).
+# ----------------------------------------------------------------------------
+
+class DialogSend(BaseModel):
+    text: str
+
+
+@app.post("/dialog/{user_id}/send")
+def dialog_send(
+    user_id: int,
+    body: DialogSend,
+    current_user_id: int = Depends(get_current_user_id),
+):
+    """Отправка сообщения пользователю user_id в диалог пары (текущий, user_id)."""
+    if user_id == current_user_id:
+        raise HTTPException(status_code=400, detail="Нельзя отправить сообщение самому себе")
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        # FK из распределённой messages в локальную users Citus не поддерживает —
+        # существование получателя проверяем здесь.
+        cursor.execute("SELECT id FROM users WHERE id = %s", (user_id,))
+        if not cursor.fetchone():
+            raise HTTPException(status_code=404, detail="User not found")
+        cursor.execute(
+            "INSERT INTO messages (dialog_id, sender_id, recipient_id, text) "
+            "VALUES (%s, %s, %s, %s)",
+            (dialogs.dialog_id(current_user_id, user_id), current_user_id, user_id, body.text),
+        )
+        conn.commit()
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    return {"message": "Сообщение отправлено"}
+
+
+@app.get("/dialog/{user_id}/list")
+def dialog_list(user_id: int, current_user_id: int = Depends(get_current_user_id)):
+    """Диалог между текущим пользователем и user_id, хронологически (старые сверху)."""
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id FROM users WHERE id = %s", (user_id,))
+        if not cursor.fetchone():
+            raise HTTPException(status_code=404, detail="User not found")
+        cursor.execute(
+            "SELECT sender_id, recipient_id, text FROM messages "
+            "WHERE dialog_id = %s ORDER BY id",
+            (dialogs.dialog_id(current_user_id, user_id),),
+        )
+        rows = cursor.fetchall()
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    # UserId в спеке Otus — строка.
+    return [{"from": str(r['sender_id']), "to": str(r['recipient_id']), "text": r['text']} for r in rows]
 
 
 if __name__ == "__main__":
