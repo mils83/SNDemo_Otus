@@ -158,20 +158,23 @@ docker compose -f docker-compose.citus.yml exec app python -m pytest tests/ -v
 docker compose -f docker-compose.citus.yml exec app \
   python scripts/dialog_load.py --seconds 120 --pairs 4 --out scripts/data/load.csv
 
-# снимок размещения шардов
-docker compose -f docker-compose.citus.yml exec app \
-  python scripts/cluster_stats.py --label before --out scripts/data/stats_before.json
-
 # решардинг: добавит worker3, запустит нагрузку, выполнит ребаланс и проверит
-# zero-errors / отсутствие потерь / размещение 3/3/2 / рост sequence
+# zero-errors / отсутствие потерь / размещение 3/3/2 / рост sequence.
+# Пишет summary, CSV нагрузки и снимки before/after.
 docker compose -f docker-compose.citus.yml exec app \
   python scripts/reshard_demo.py --seconds 120 --out scripts/data/reshard_summary.json
 
-# графики в scripts/data/img/ (scripts/ смонтирован в контейнер)
+# демонстрация «эффекта Леди Гаги»: JSON {shardid: count} для графика
 docker compose -f docker-compose.citus.yml exec app \
-  python scripts/plot_report.py --load scripts/data/load.csv \
+  python scripts/lady_gaga_stats.py --messages 20 --out scripts/data/lady_gaga.json
+
+# графики в scripts/data/img/ (scripts/ смонтирован в контейнер; окно
+# ребаланса берётся из summary, JSON Леди Гаги — из шага выше)
+docker compose -f docker-compose.citus.yml exec app \
+  python scripts/plot_report.py --load scripts/data/reshard_load.csv \
+  --summary scripts/data/reshard_summary.json \
   --before scripts/data/stats_before.json --after scripts/data/stats_after.json \
-  --outdir scripts/data/img/
+  --lady-json scripts/data/lady_gaga.json --outdir scripts/data/img/
 ```
 
 Мониторинг: Prometheus — `http://localhost:9090`, Grafana —
