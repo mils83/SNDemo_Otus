@@ -5,17 +5,23 @@ from conftest import PASSWORD, auth
 from dialogs import dialog_id
 
 
-def test_eight_shards_on_two_workers(db):
+def test_shards_spread_over_workers(db):
+    """Шарды распределены по всем активным воркерам, размещение выровнено."""
     with db.cursor() as cur:
         cur.execute("""SELECT count(*) AS c FROM pg_dist_shard
                        WHERE logicalrelid = 'messages'::regclass""")
         assert cur.fetchone()["c"] == 8
+        cur.execute("SELECT count(*) AS c FROM pg_dist_node WHERE isactive")
+        active = cur.fetchone()["c"]
         # узлы различаются nodename (nodeport у всех воркеров 5432)
-        cur.execute("""SELECT count(DISTINCT p.nodename) AS c
+        cur.execute("""SELECT p.nodename, count(*) AS c
                        FROM pg_dist_shard_placement p
                        JOIN pg_dist_shard s ON s.shardid = p.shardid
-                       WHERE s.logicalrelid = 'messages'::regclass""")
-        assert cur.fetchone()["c"] == 2
+                       WHERE s.logicalrelid = 'messages'::regclass
+                       GROUP BY p.nodename""")
+        per_node = {r["nodename"]: r["c"] for r in cur.fetchall()}
+    assert len(per_node) == active, per_node
+    assert max(per_node.values()) - min(per_node.values()) <= 1, per_node
 
 
 def test_single_shard_routing(db):
