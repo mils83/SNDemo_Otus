@@ -1,0 +1,22 @@
+# Prometheus стенда Citus (профиль monitoring).
+# Метка node проставляется статически per-target — по ней templating дашборда.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: postgres
+    static_configs:
+      - targets: ["exporter-coordinator:9187"]
+        labels:
+          node: coordinator
+      - targets: ["exporter-worker1:9187"]
+        labels:
+          node: worker1
+      - targets: ["exporter-worker2:9187"]
+        labels:
+          node: worker2
+      # worker3 поднимается профилем scale; до этого target down — ожидаемо.
+      - targets: ["exporter-worker3:9187"]
+        labels:
+          node: worker3

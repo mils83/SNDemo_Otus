@@ -120,8 +120,87 @@ services:
       redis:
         condition: service_started
 
+  # --------------------------------------------------------------------------
+  # Профиль monitoring: postgres_exporter на узел + Prometheus + Grafana.
+  # Лабораторные креды Grafana admin/admin (как postgres/postgres у БД).
+  # --------------------------------------------------------------------------
+  exporter-coordinator:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    container_name: social_citus_exporter_coordinator
+    profiles: [monitoring]
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres@coordinator:5432/social_network?sslmode=disable"
+    depends_on:
+      coordinator:
+        condition: service_healthy
+
+  exporter-worker1:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    container_name: social_citus_exporter_worker1
+    profiles: [monitoring]
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres@worker1:5432/social_network?sslmode=disable"
+    depends_on:
+      worker1:
+        condition: service_healthy
+
+  exporter-worker2:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    container_name: social_citus_exporter_worker2
+    profiles: [monitoring]
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres@worker2:5432/social_network?sslmode=disable"
+    depends_on:
+      worker2:
+        condition: service_healthy
+
+  # Жизненный цикл вместе с worker3 (профиль scale): без воркера exporter
+  # не нужен, а при monitoring-only дал бы вечно down-таргет в Prometheus.
+  exporter-worker3:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    container_name: social_citus_exporter_worker3
+    profiles: [scale]
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres@worker3:5432/social_network?sslmode=disable"
+    depends_on:
+      worker3:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: social_citus_prometheus
+    profiles: [monitoring]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # named volume: bind-каталог docker создал бы от root, а prometheus
+      # работает под nobody и не смог бы писать TSDB.
+      - prometheus_data:/prometheus
+    depends_on:
+      - exporter-coordinator
+      - exporter-worker1
+      - exporter-worker2
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: social_citus_grafana
+    profiles: [monitoring]
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
 volumes:
   citus_coordinator_data:
   citus_worker1_data:
   citus_worker2_data:
   citus_worker3_data:
+  prometheus_data:
+  grafana_data:
