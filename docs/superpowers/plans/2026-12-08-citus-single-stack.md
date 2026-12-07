@@ -45,7 +45,7 @@
 - [ ] **Step 1: Переписать compose**
 
 - Корень: `name: social`.
-- `coordinator`: `citusdata/citus:14.2.0-pg17`, `container_name: social_coordinator`, `command: ["postgres","-c","wal_level=logical"]`, env Postgres + `POSTGRES_HOST_AUTH_METHOD: trust`, port `5432`, mounts `./init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro`, `./scripts/dialog_schema.sql:/docker-entrypoint-initdb.d/02-dialog.sql:ro`, volume `citus_coordinator_data:/var/lib/postgresql/data`, healthcheck `pg_isready`, network alias `db` (для старых `DB_HOST=db`), `depends_on` worker1/worker2 healthy.
+- `coordinator`: ... volume `citus_coordinator_data:/var/lib/postgresql/data`, healthcheck `pg_isready -h 127.0.0.1` (TCP — только после финального старта, не на временном init-сервере), `depends_on` worker1/worker2 healthy.
 - `worker1`/`worker2`/`worker3`: тот же образ, `wal_level=logical`, trust, свои volume и healthcheck; у `worker3` — `profiles: [scale]`, `container_name: social_worker3`.
 - `db`: `postgres:17-alpine`, `container_name: social_db`, `entrypoint: ["sleep","infinity"]`, env `PGHOST=coordinator`, `PGUSER=postgres`, `PGPASSWORD=postgres`, `PGDATABASE=social_network`, без портов и volume; комментарий «совместимость, не база»; `depends_on` coordinator healthy.
 - `redis`, `rabbitmq`: перенести из текущего основного compose как есть (порты 6379; 5672/15672/15692; healthcheck; `rabbitmq_data`; mounts `monitoring/rabbitmq/*`).

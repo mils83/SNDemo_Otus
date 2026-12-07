@@ -13,7 +13,8 @@
 ### Стек в Docker
 
 Команды выполняются из корня проекта. Основной стек — Citus (координатор и два
-воркера), Redis, RabbitMQ, API, воркер ленты, WebSocket-сервис и мониторинг:
+воркера), Redis, RabbitMQ, API, воркер ленты и WebSocket-сервис. Prometheus и Grafana
+подключаются профилем `monitoring`:
 
 ```bash
 # без мониторинга
@@ -40,8 +41,8 @@ docker compose --profile scale --profile monitoring up -d
 ```
 
 Свежий volume инициализируется `init.sql` и `scripts/dialog_schema.sql` автоматически.
-Стек работает на PostgreSQL 17 (образ Citus 14.2). Если volume остались от прошлых
-запусков и нужна чистая инициализация: `docker compose down -v`.
+Стек работает на PostgreSQL 17 (образ Citus 14.2). Для чистой инициализации Citus
+удалите только его volume (см. раздел «Обновление с прошлых стендов»).
 
 Кластер с двумя streaming-репликами — отдельный стенд:
 
@@ -175,7 +176,9 @@ docker compose exec app \
 ```
 
 Мониторинг: Prometheus — `http://localhost:9090`, Grafana — `http://localhost:3000`
-(вход `admin/admin`), дашборд `Citus cluster`.
+(вход `admin/admin`), дашборд `Citus cluster`. Prometheus и Grafana поднимаются профилем
+`monitoring`. Цель `exporter-worker3` появляется только с профилем `scale`; до этого она
+ожидаемо `down`.
 
 `POSTGRES_HOST_AUTH_METHOD: trust`, пароли `postgres/postgres` и `admin/admin` у Grafana —
 осознанные лабораторные упрощения, как и в replication-стеке; в реальном окружении нужны
@@ -265,6 +268,38 @@ docker compose start rabbitmq
   `docker exec social_db psql ...`. Реальная база данных — `coordinator`.
 - Отчёты прошлых ДЗ не переписаны: они описывают стенд на момент выполнения, а команды
   остаются валидными через заглушку.
+
+## Обновление с прошлых стендов
+
+Старый Citus-стенд запускался отдельным проектом (имя проекта = имя каталога) с
+контейнерами `social_citus_*`. После перехода такие контейнеры могут держать порты
+5432/6379/8000/9090/3000, а команда `docker compose -f docker-compose.citus.yml down`
+теперь относится к проекту `social` и их не удалит. Перед первым запуском проверьте:
+
+```bash
+docker compose ls -a
+docker volume ls
+```
+
+Остановите и удалите найденные старые проекты по их фактическим именам, например:
+
+```bash
+docker compose -p <старое-имя> down -v
+# или, если проект уже не описан конфигом:
+docker rm -f social_citus_coordinator social_citus_worker1 social_citus_worker2 \
+  social_citus_redis social_citus_app
+```
+
+`docker compose down -v` для текущего проекта удаляет **все** его volume, включая
+`social_rabbitmq_data`, `social_prometheus_data` и `social_grafana_data`. Если нужно
+сбросить только Citus:
+
+```bash
+docker compose down
+docker volume rm social_citus_coordinator_data social_citus_worker1_data \
+  social_citus_worker2_data social_citus_worker3_data
+docker compose up -d --build
+```
 
 ## Тестирование через Postman
 

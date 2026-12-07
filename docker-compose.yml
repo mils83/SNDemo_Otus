@@ -24,10 +24,14 @@ services:
       - ./scripts/dialog_schema.sql:/docker-entrypoint-initdb.d/02-dialog.sql:ro
       - citus_coordinator_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d social_network"]
+      # -h обязателен: без него pg_isready отвечает через unix-сокет
+      # временного сервера, который entrypoint поднимает на время initdb,
+      # и контейнер может стать healthy до завершения инициализации.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d social_network"]
       interval: 5s
       timeout: 3s
       retries: 10
+      start_period: 10s
     depends_on:
       worker1:
         condition: service_healthy
@@ -46,10 +50,11 @@ services:
     volumes:
       - citus_worker1_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d social_network"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d social_network"]
       interval: 5s
       timeout: 3s
       retries: 10
+      start_period: 10s
 
   worker2:
     image: citusdata/citus:14.2.0-pg17
@@ -63,10 +68,11 @@ services:
     volumes:
       - citus_worker2_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d social_network"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d social_network"]
       interval: 5s
       timeout: 3s
       retries: 10
+      start_period: 10s
 
   worker3:
     image: citusdata/citus:14.2.0-pg17
@@ -81,10 +87,11 @@ services:
     volumes:
       - citus_worker3_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d social_network"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d social_network"]
       interval: 5s
       timeout: 3s
       retries: 10
+      start_period: 10s
 
   # Совместимость, НЕ база: psql-клиент к координатору для старых команд вида
   # `docker compose exec db psql ...` и `docker exec social_db psql ...`.
@@ -238,6 +245,7 @@ services:
 
   prometheus:
     image: prom/prometheus:v3.16.0
+    container_name: social_prometheus
     profiles: [monitoring]
     ports:
       - "9090:9090"
@@ -250,9 +258,16 @@ services:
       - exporter-coordinator
       - exporter-worker1
       - exporter-worker2
+      # Чтобы `up -d prometheus` поднимал и источники метрик приложений,
+      # а не только экспортеры БД.
+      - rabbitmq
+      - app
+      - worker
+      - ws
 
   grafana:
     image: grafana/grafana:13.3.2
+    container_name: social_grafana
     profiles: [monitoring]
     ports:
       - "3000:3000"

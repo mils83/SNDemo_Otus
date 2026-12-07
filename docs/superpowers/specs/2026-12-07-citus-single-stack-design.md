@@ -115,9 +115,9 @@ PostgreSQL 18 (Redis, RabbitMQ, воркер ленты, WebSocket, монито
 - Сервис `db` — не база, а psql-клиент для старых команд: образ postgres:17-alpine,
   `entrypoint: ["sleep", "infinity"]`, env `PGHOST=coordinator`, `PGUSER=postgres`,
   `PGPASSWORD=postgres`, `PGDATABASE=social_network`, `container_name: social_db`.
-  Портов и volume нет; на coordinator добавлен сетевой алиас `db`, чтобы старые
-  `DB_HOST=db` тоже работали. В compose это явно помечено комментарием
-  «совместимость, не база».
+  Портов и volume нет; сетевого алиаса `db` у coordinator НЕТ (иначе DNS-имя `db`
+  указывало бы и на координатор, и на шим). `DB_HOST` везде — `coordinator`. В compose
+  это явно помечено комментарием «совместимость, не база».
 
 ### 4. Мониторинг
 
@@ -147,7 +147,8 @@ include:
   - `docker compose -f docker-compose.citus.yml up/exec app/--profile ...` — работают,
     project name и сервисы общие;
   - `docker compose exec db psql ...` и `docker exec social_db psql ...` — работают
-    через psql-шим `db` (реальная база — `coordinator`, алиас `db` в сети);
+    через psql-шим `db` (реальная база — `coordinator`; сетевого алиаса `db` нет,
+    чтобы DNS-имя не указывало на два контейнера);
   - `docker compose exec coordinator psql ...` — работает напрямую;
   - README обновляется под канонические команды (`coordinator`), исторические отчёты
     не редактируются.
