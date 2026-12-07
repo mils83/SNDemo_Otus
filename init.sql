@@ -38,3 +38,30 @@ CREATE TABLE IF NOT EXISTS write_test (
     payload TEXT,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- ----------------------------------------------------------------------------
+-- ДЗ «Лента постов от друзей»: друзья и посты.
+-- Дружба симметричная и хранится ДВУМЯ строками (A->B и B->A): запрос
+-- «мои друзья» и fan-out ленты — один проход по первичному ключу.
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS friends (
+    user_id   INTEGER NOT NULL REFERENCES users(id),
+    friend_id INTEGER NOT NULL REFERENCES users(id),
+    PRIMARY KEY (user_id, friend_id),
+    CHECK (user_id <> friend_id)
+);
+
+-- ----------------------------------------------------------------------------
+-- posts.id — UUID (строковый id по спецификации Otus), seq — монотонный
+-- BIGSERIAL для порядка сортировки в ленте (score в Redis ZSET).
+-- Индекс (author_user_id, seq DESC) обслуживает перестройку ленты и
+-- backfill последних 1000 постов автора.
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS posts (
+    id             UUID PRIMARY KEY,
+    author_user_id INTEGER NOT NULL REFERENCES users(id),
+    text           TEXT NOT NULL,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    seq            BIGSERIAL
+);
+CREATE INDEX IF NOT EXISTS idx_posts_author_seq ON posts (author_user_id, seq DESC);
