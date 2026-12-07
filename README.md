@@ -1,41 +1,61 @@
 # Социальная сеть: учебный проект (ДЗ)
 
-Приложение — монолит на FastAPI, база данных — PostgreSQL. С базой оно работает через
-драйвер `psycopg2`, без ORM.
+Приложение — монолит на FastAPI. Данные хранит PostgreSQL под управлением Citus
+(координатор и воркеры); приложение работает с ним через драйвер `psycopg2`, без ORM.
 
 ## Требования
 
-- Docker и Docker Compose
+- Docker и Docker Compose 2.20+
 - Python 3.10+ — если запускаете приложение без Docker
 
 ## Запуск приложения
 
 ### Стек в Docker
 
-Команды выполняются из корня проекта.
-
-Основной стек — PostgreSQL, Redis и приложение:
+Команды выполняются из корня проекта. Основной стек — Citus (координатор и два
+воркера), Redis, RabbitMQ, API, воркер ленты и WebSocket-сервис. Prometheus и Grafana
+подключаются профилем `monitoring`:
 
 ```bash
+# без мониторинга
 docker compose up -d --build
+
+# весь стек, включая Prometheus и Grafana
+docker compose --profile monitoring up -d --build
 ```
 
-PostgreSQL поднимается на `localhost:5432` (скрипт `init.sql` выполнится автоматически),
-Redis — на `localhost:6379`, приложение — на `http://localhost:8000`, Swagger UI —
-на `http://localhost:8000/docs`. Этого достаточно для ДЗ «Лента».
+| Сервис | Адрес (локально) | Назначение |
+| --- | --- | --- |
+| app (REST API) | http://localhost:8000 | FastAPI, Swagger UI `/docs` |
+| coordinator | localhost:5432 | координатор Citus; здесь `users/friends/posts`, `messages` распределена |
+| redis | localhost:6379 | кэш ленты |
+| rabbitmq | localhost:5672, UI http://localhost:15672 | брокер (social/social) |
+| ws (WebSocket) | ws://localhost:8001-8003/post/feed/posted | канал обновления ленты |
+| prometheus | http://localhost:9090 | метрики Citus, RabbitMQ, API, воркера и WS |
+| grafana | http://localhost:3000 (admin/admin) | дашборды «Citus cluster» и «Online feed» |
 
-Кластер с двумя репликами:
+Третий воркер для демонстрации решардинга поднимается профилем `scale`:
+
+```bash
+docker compose --profile scale --profile monitoring up -d
+```
+
+Свежий volume инициализируется `init.sql` и `scripts/dialog_schema.sql` автоматически.
+Стек работает на PostgreSQL 17 (образ Citus 14.2). Для чистой инициализации Citus
+удалите только его volume (см. раздел «Обновление с прошлых стендов»).
+
+Кластер с двумя streaming-репликами — отдельный стенд:
 
 ```bash
 docker compose -f docker-compose.replication.yml up -d
 ```
 
 - мастер `social_master:5432`;
-- streaming-реплики: `social_replica1:5433` (`replica_a`) и `social_replica2:5434` (`replica_b`).
+- реплики `social_replica1:5433` (`replica_a`) и `social_replica2:5434` (`replica_b`).
 
-В кластерных compose-файлах включены `POSTGRES_HOST_AUTH_METHOD: trust` и trust-доступ для
-роли `replicator`. Для лабораторной это осознанное упрощение; в реальном окружении нужны
-SCRAM и отдельный `pg_hba`.
+В кластерных compose-файлах включены `POSTGRES_HOST_AUTH_METHOD: trust` и trust-доступ
+для роли `replicator`. Для лабораторной это осознанное упрощение; в реальном окружении
+нужны SCRAM и отдельный `pg_hba`.
 
 ### Зависимости и локальный запуск
 
@@ -89,7 +109,7 @@ docker compose exec app python scripts/measure_feed.py --requests 200
 от предыдущих ДЗ, примените идемпотентную миграцию:
 
 ```bash
-docker compose exec -T db psql -U postgres -d social_network < scripts/feed_schema.sql
+docker compose exec -T coordinator psql -U postgres -d social_network < scripts/feed_schema.sql
 ```
 
 Redis работает без persistence: после рестарта контейнера кэш пустой, и ленты
@@ -108,20 +128,12 @@ Redis работает без persistence: после рестарта конт�
 таблицами, графиками и скриншотами Grafana:
 [docs/reports/report_dialog.md](docs/reports/report_dialog.md).
 
-```bash
-# координатор + 2 воркера + redis + app (coordinator:5432, app:8000)
-docker compose -f docker-compose.citus.yml up -d --build
-
-# полный стенд: третий воркер и мониторинг
-docker compose -f docker-compose.citus.yml --profile scale --profile monitoring up -d --build
-```
-
-Свежий volume инициализируется `init.sql` и `scripts/dialog_schema.sql` автоматически. Для
+Стенд входит в основной compose, отдельный запуск не нужен. Свежий volume
+инициализируется `init.sql` и `scripts/dialog_schema.sql` автоматически. Для
 существующего volume идемпотентная схема применяется вручную:
 
 ```bash
-docker compose -f docker-compose.citus.yml exec -T coordinator \
-  psql -U postgres -d social_network < scripts/dialog_schema.sql
+docker compose exec -T coordinator psql -U postgres -d social_network < scripts/dialog_schema.sql
 ```
 
 Эндпоинты (Bearer JWT; Swagger UI: `http://localhost:8000/docs`):
@@ -134,29 +146,29 @@ docker compose -f docker-compose.citus.yml exec -T coordinator \
 Тесты запускаются внутри контейнера `app` (там смонтированы `tests/`):
 
 ```bash
-docker compose -f docker-compose.citus.yml exec app python -m pytest tests/ -v
+docker compose exec app python -m pytest tests/ -v
 ```
 
 Нагрузка, снимки кластера, графики и демонстрация решардинга:
 
 ```bash
 # непрерывная нагрузка send/list, CSV-метрики по секундам
-docker compose -f docker-compose.citus.yml exec app \
+docker compose exec app \
   python scripts/dialog_load.py --seconds 120 --pairs 4 --out scripts/data/load.csv
 
 # решардинг: добавит worker3, запустит нагрузку, выполнит ребаланс и проверит
 # zero-errors / отсутствие потерь / размещение 3/3/2 / рост sequence.
 # Пишет summary, CSV нагрузки и снимки before/after.
-docker compose -f docker-compose.citus.yml exec app \
+docker compose exec app \
   python scripts/reshard_demo.py --seconds 120 --out scripts/data/reshard_summary.json
 
 # демонстрация «эффекта Леди Гаги»: JSON {shardid: count} для графика
-docker compose -f docker-compose.citus.yml exec app \
+docker compose exec app \
   python scripts/lady_gaga_stats.py --messages 20 --out scripts/data/lady_gaga.json
 
 # графики в scripts/data/img/ (окно ребаланса берётся из summary,
 # JSON Леди Гаги — из шага выше)
-docker compose -f docker-compose.citus.yml exec app \
+docker compose exec app \
   python scripts/plot_report.py --load scripts/data/reshard_load.csv \
   --summary scripts/data/reshard_summary.json \
   --before scripts/data/stats_before.json --after scripts/data/stats_after.json \
@@ -164,7 +176,9 @@ docker compose -f docker-compose.citus.yml exec app \
 ```
 
 Мониторинг: Prometheus — `http://localhost:9090`, Grafana — `http://localhost:3000`
-(вход `admin/admin`), дашборд `Citus cluster`.
+(вход `admin/admin`), дашборд `Citus cluster`. Prometheus и Grafana поднимаются профилем
+`monitoring`. Цель `exporter-worker3` появляется только с профилем `scale`; до этого она
+ожидаемо `down`.
 
 `POSTGRES_HOST_AUTH_METHOD: trust`, пароли `postgres/postgres` и `admin/admin` у Grafana —
 осознанные лабораторные упрощения, как и в replication-стеке; в реальном окружении нужны
@@ -185,20 +199,9 @@ fan-out режется на чанки по 100 и разбирается нес
 RabbitMQ недоступен, API переходит на прежний синхронный fan-out, а не отвечает ошибкой.
 
 ```bash
-# весь стек, включая Prometheus и Grafana
-docker compose --profile monitoring up -d --build
-
 # масштабирование WS-сервиса и воркеров
 docker compose up -d --scale ws=3 --scale worker=4
 ```
-
-| Сервис | Адрес (локально) | Назначение |
-| --- | --- | --- |
-| app (REST API) | http://localhost:8000 | FastAPI, Swagger UI `/docs` |
-| ws (WebSocket) | ws://localhost:8001-8003/post/feed/posted | канал обновления ленты |
-| rabbitmq | localhost:5672, UI http://localhost:15672 | брокер (social/social) |
-| prometheus | http://localhost:9090 | метрики брокера, API, воркера и WS |
-| grafana | http://localhost:3000 (admin/admin) | дашборд «Online feed» |
 
 При подключении к WebSocket передайте токен в заголовке handshake:
 
@@ -254,6 +257,49 @@ docker compose start rabbitmq
 
 Отчёт с замерами, графиками и описанием масштабирования RabbitMQ:
 [docs/reports/report_online_feed.md](docs/reports/report_online_feed.md).
+
+## Совместимость со старыми инструкциями
+
+- `docker-compose.citus.yml` — заглушка с `include: docker-compose.yml`. Команды
+  `docker compose -f docker-compose.citus.yml ...` из отчётов прошлых ДЗ работают и
+  поднимают тот же проект `social`; отдельного стека больше нет.
+- Сервис `db` (контейнер `social_db`) — не база, а psql-клиент к `coordinator`. Он нужен,
+  чтобы работали старые команды вида `docker compose exec db psql ...` и
+  `docker exec social_db psql ...`. Реальная база данных — `coordinator`.
+- Отчёты прошлых ДЗ не переписаны: они описывают стенд на момент выполнения, а команды
+  остаются валидными через заглушку.
+
+## Обновление с прошлых стендов
+
+Старый Citus-стенд запускался отдельным проектом (имя проекта = имя каталога) с
+контейнерами `social_citus_*`. После перехода такие контейнеры могут держать порты
+5432/6379/8000/9090/3000, а команда `docker compose -f docker-compose.citus.yml down`
+теперь относится к проекту `social` и их не удалит. Перед первым запуском проверьте:
+
+```bash
+docker compose ls -a
+docker volume ls
+```
+
+Остановите и удалите найденные старые проекты по их фактическим именам, например:
+
+```bash
+docker compose -p <старое-имя> down -v
+# или, если проект уже не описан конфигом:
+docker rm -f social_citus_coordinator social_citus_worker1 social_citus_worker2 \
+  social_citus_redis social_citus_app
+```
+
+`docker compose down -v` для текущего проекта удаляет **все** его volume, включая
+`social_rabbitmq_data`, `social_prometheus_data` и `social_grafana_data`. Если нужно
+сбросить только Citus:
+
+```bash
+docker compose down
+docker volume rm social_citus_coordinator_data social_citus_worker1_data \
+  social_citus_worker2_data social_citus_worker3_data
+docker compose up -d --build
+```
 
 ## Тестирование через Postman
 
