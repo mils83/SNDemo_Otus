@@ -135,6 +135,17 @@ def fanout_post(post_id: str, seq: int, friend_ids: list) -> None:
         logger.warning("fanout_post: Redis недоступен, пост %s не разослан", post_id)
 
 
+def materialize_post(post: dict, friend_ids: list) -> None:
+    """Материализация поста в ленты для воркера очереди (в отличие от
+    best-effort fanout_post ОШИБКИ ПРОБРАСЫВАЮТСЯ: warm-ключ, пропустивший
+    пост, сам не перестроится — ленивое чтение срабатывает только при
+    отсутствии ключа). post должен содержать seq (воркер берёт его из БД)."""
+    if not friend_ids:
+        return
+    get_redis().set(_post_key(post['id']), json.dumps(post, ensure_ascii=False))
+    _zadd_warm([_feed_key(u) for u in friend_ids], {post['id']: post['seq']})
+
+
 def remove_post_from_feeds(conn, post_id: str, friend_ids: list) -> None:
     """ZREM не создаёт ключ — проверка тёплого ключа не нужна.
     Если лента была полной (1000), после удаления в неё должен подняться

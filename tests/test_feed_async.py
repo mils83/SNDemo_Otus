@@ -34,3 +34,20 @@ def test_publish_post_created_false_when_broker_unreachable(monkeypatch):
 
     monkeypatch.setattr(mq, "_get_channel", boom)
     assert mq.publish_post_created("p", "t", 1) is False
+
+
+def test_materialize_post_raises_redis_error(monkeypatch):
+    import redis
+    import feed_cache
+
+    class Boom:
+        def set(self, *args, **kwargs):
+            raise redis.RedisError("down")
+
+    monkeypatch.setattr(feed_cache, "get_redis", lambda: Boom())
+    try:
+        feed_cache.materialize_post({"id": "p", "text": "t", "author_user_id": "1", "seq": 1}, [2])
+    except redis.RedisError:
+        pass
+    else:
+        raise AssertionError("RedisError должен пробрасываться, а не подавляться")
