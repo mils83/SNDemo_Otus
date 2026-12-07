@@ -130,16 +130,17 @@ def publish_post_created(post_id: str, text: str, author_user_id: int) -> bool:
 
     Возвращает True при подтверждённой доставке; False при любой ошибке
     брокера или unroutable — вызывающий код обязан откатиться на sync fan-out.
+    Простаивающее кэшированное соединение брокер закрывает по heartbeat:
+    первая попытка после паузы может упасть на «свежем» сбросе, поэтому одна
+    повторная попытка со свежим соединением, и только потом fallback.
     """
-    try:
-        channel = _get_channel()
-        publish_json(
-            channel, POSTS_EXCHANGE, RK_POST_CREATED,
-            ws_payload({"id": post_id, "text": text, "author_user_id": author_user_id}),
-            mandatory=True,
-        )
-        return True
-    except (pika.exceptions.AMQPError, OSError) as exc:
-        logger.warning("publish_post_created: брокер недоступен (%s) — fallback на sync fan-out", exc)
-        _reset_channel()
-        return False
+    payload = ws_payload({"id": post_id, "text": text, "author_user_id": author_user_id})
+    for attempt in (1, 2):
+        try:
+            channel = _get_channel()
+            publish_json(channel, POSTS_EXCHANGE, RK_POST_CREATED, payload, mandatory=True)
+            return True
+        except (pika.exceptions.AMQPError, OSError) as exc:
+            logger.warning("publish_post_created: попытка %d не удалась (%s)", attempt, exc)
+            _reset_channel()
+    return False

@@ -108,10 +108,10 @@ class _Relay:
             logger.info("сокет %s закрыт, событие не доставлено", self.uid)
 
     async def run(self) -> None:
+        """Очередь уже прибинжена (connect_broker до accept): consume и цикл."""
         WS_CONNECTIONS.labels(instance=self.instance).inc()
         WS_ACTIVE.labels(instance=self.instance).inc()
         try:
-            await self.connect_broker()
             self.consumer_tag = await self.queue.consume(self._on_message)
             # Читаем, пока клиент не отключится (клиент ничего не шлёт,
             # receive_text просто висит и поднимает WebSocketDisconnect).
@@ -119,8 +119,6 @@ class _Relay:
                 await self.websocket.receive_text()
         except WebSocketDisconnect:
             pass
-        except aio_pika.exceptions.AMQPConnectionError:
-            logger.warning("RabbitMQ недоступен для %s — события этого окна теряются", self.uid)
         finally:
             WS_ACTIVE.labels(instance=self.instance).dec()
             if self.consumer_tag and self.queue:
@@ -132,6 +130,9 @@ class _Relay:
                 await self.connection.close()
 
 
+CLOSE_BROKER_UNAVAILABLE = 1013  # Try Again Later
+
+
 @app.websocket("/post/feed/posted")
 async def post_feed_posted(websocket: WebSocket):
     uid = decode_token(_bearer_token(websocket))
@@ -139,8 +140,17 @@ async def post_feed_posted(websocket: WebSocket):
         WS_AUTH_FAILURES.labels(instance=instance_name()).inc()
         await websocket.close(code=CLOSE_UNAUTHORIZED)
         return
-    await websocket.accept(headers=[(b"x-ws-instance", instance_name().encode())])
     relay = _Relay(websocket, uid)
+    try:
+        # Очередь и биндинг ДО accept: между "клиент считает себя
+        # подписанным" и биндингом нет окна, в которое событие ушло бы
+        # в exchange без очереди.
+        await relay.connect_broker()
+    except aio_pika.exceptions.AMQPConnectionError:
+        logger.warning("брокер недоступен, handshake отклонён (uid=%s)", uid)
+        await websocket.close(code=CLOSE_BROKER_UNAVAILABLE)
+        return
+    await websocket.accept(headers=[(b"x-ws-instance", relay.instance.encode())])
     logger.info("WS открыт: uid=%d, инстанс=%s", uid, relay.instance)
     await relay.run()
 

@@ -36,6 +36,30 @@ def test_publish_post_created_false_when_broker_unreachable(monkeypatch):
     assert mq.publish_post_created("p", "t", 1) is False
 
 
+def test_publish_post_created_retries_after_stale_connection(monkeypatch):
+    import pika
+    import mq
+
+    class FakeChannel:
+        is_open = True
+
+        def basic_publish(self, *args, **kwargs):
+            FakeChannel.published += 1
+
+    FakeChannel.published = 0
+    attempts = {"n": 0}
+
+    def fake_channel():
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise pika.exceptions.StreamLostError("reset")
+        return FakeChannel()
+
+    monkeypatch.setattr(mq, "_get_channel", fake_channel)
+    assert mq.publish_post_created("p", "t", 1) is True
+    assert FakeChannel.published == 1
+
+
 def test_materialize_post_raises_redis_error(monkeypatch):
     import redis
     import feed_cache
