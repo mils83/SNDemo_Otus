@@ -1,0 +1,8 @@
+# Совместимость со старыми командами: канонический стек — docker-compose.yml.
+# Оставлен для отчётов прошлых ДЗ и привычных команд вида
+# `docker compose -f docker-compose.citus.yml exec app ...`.
+# Проект назван явно: иначе имя зависело бы от каталога и старые exec/volume
+# указывали бы не туда.
+name: social
+include:
+  - docker-compose.yml

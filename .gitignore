@@ -42,3 +42,7 @@ scripts/data/
 
 #Superpowers SDD runtime workspace
 .superpowers/
+
+# ДЗ «Диалоги»: данные мониторинга и кэш pytest
+monitoring/data/
+.pytest_cache/
