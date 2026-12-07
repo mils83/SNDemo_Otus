@@ -3,10 +3,12 @@ from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel
 from datetime import date
 from typing import Optional, Union
+from uuid import uuid4, UUID
 from jose import jwt, JWTError
 import psycopg2.errors
 from database import get_db_connection, put_db_connection, _POOL_STATS
 from auth import get_password_hash, verify_password, create_access_token, SECRET_KEY, ALGORITHM
+import feed_cache
 
 
 app = FastAPI(title="Social Network Skeleton")
@@ -131,7 +133,7 @@ def login(form_data: OAuth2PasswordRequestForm = Depends()):
             headers={"WWW-Authenticate": "Bearer"},
         )
     
-    access_token = create_access_token(data={"sub": form_data.username})
+    access_token = create_access_token(data={"sub": form_data.username, "uid": db_user['id']})
     return {"access_token": access_token, "token_type": "bearer"}
 
 @app.get("/user/get/{user_id}", response_model=UserResponse)
@@ -190,6 +192,227 @@ def search_users(
             interests=r['interests'], city=r['city'],
         ) for r in rows
     ]
+
+# ----------------------------------------------------------------------------
+# ДЗ «Лента постов от друзей»: друзья и CRUD постов.
+# Авторизация — существующий Bearer JWT; id пользователя берётся из claim uid
+# (добавлен в /login), для старых токенов без uid — fallback username -> id.
+# ----------------------------------------------------------------------------
+
+def get_current_user_id(token: str = Depends(oauth2_scheme)) -> int:
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    except JWTError:
+        raise credentials_exception
+    uid = payload.get("uid")
+    if uid is not None:
+        return int(uid)
+    username = payload.get("sub")
+    if username is None:
+        raise credentials_exception
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id FROM users WHERE username = %s", (username,))
+        row = cursor.fetchone()
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    if not row:
+        raise credentials_exception
+    return row['id']
+
+
+def _valid_post_id(post_id: str) -> str:
+    """Битый UUID трактуем как отсутствующий пост (404), а не 500 от БД.
+    Возвращает КАНОНИЧЕСКУЮ форму: PostgreSQL принимает uppercase/без
+    дефисов как тот же uuid, но ключи Redis должны совпадать с лентой."""
+    try:
+        return str(UUID(post_id))
+    except (ValueError, AttributeError, TypeError):
+        raise HTTPException(status_code=404, detail="Post not found")
+
+
+@app.put("/friend/add/{user_id}")
+@app.put("/friend/set/{user_id}")
+def add_friend(user_id: int, current_user_id: int = Depends(get_current_user_id)):
+    """Дружба симметричная: две строки (A->B и B->A). /friend/set — алиас
+    из актуальной спеки Otus, обработчик общий."""
+    if user_id == current_user_id:
+        raise HTTPException(status_code=400, detail="Нельзя добавить в друзья самого себя")
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute("SELECT id FROM users WHERE id = %s", (user_id,))
+        if not cursor.fetchone():
+            raise HTTPException(status_code=404, detail="User not found")
+        cursor.execute(
+            "INSERT INTO friends (user_id, friend_id) VALUES (%s, %s), (%s, %s) "
+            "ON CONFLICT DO NOTHING",
+            (current_user_id, user_id, user_id, current_user_id)
+        )
+        conn.commit()
+        # Инвалидация: последние 1000 постов нового друга — в мою ленту,
+        # мои — в ленту друга (только тёплые ключи, холодные перестроятся).
+        feed_cache.backfill_friend_feed(conn, current_user_id, user_id)
+        feed_cache.backfill_friend_feed(conn, user_id, current_user_id)
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    return {"message": "Пользователь успешно указал своего друга"}
+
+
+@app.put("/friend/delete/{user_id}")
+def delete_friend(user_id: int, current_user_id: int = Depends(get_current_user_id)):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "DELETE FROM friends "
+            "WHERE (user_id = %s AND friend_id = %s) OR (user_id = %s AND friend_id = %s)",
+            (current_user_id, user_id, user_id, current_user_id)
+        )
+        conn.commit()
+        # Инвалидация: посты бывшего друга убираем из обеих лент.
+        feed_cache.remove_friend_posts(conn, current_user_id, user_id)
+        feed_cache.remove_friend_posts(conn, user_id, current_user_id)
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    return {"message": "Пользователь успешно удалил из друзей пользователя"}
+
+
+class PostCreate(BaseModel):
+    text: str
+
+class PostUpdate(BaseModel):
+    id: str
+    text: str
+
+class Post(BaseModel):
+    id: str
+    text: str
+    author_user_id: str
+
+
+@app.post("/post/create")
+def create_post(body: PostCreate, current_user_id: int = Depends(get_current_user_id)):
+    post_id = str(uuid4())
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "INSERT INTO posts (id, author_user_id, text) VALUES (%s, %s, %s) RETURNING seq",
+            (post_id, current_user_id, body.text)
+        )
+        seq = cursor.fetchone()['seq']
+        conn.commit()
+        # Сначала коммит в БД, затем кэш: тело + fan-out в ленты друзей.
+        post = {"id": post_id, "text": body.text, "author_user_id": str(current_user_id)}
+        feed_cache.cache_post(post)
+        cursor.execute("SELECT friend_id FROM friends WHERE user_id = %s", (current_user_id,))
+        friend_ids = [r['friend_id'] for r in cursor.fetchall()]
+        feed_cache.fanout_post(post_id, seq, friend_ids)
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    # По спеке Otus ответ — PostId, т.е. JSON-строка с идентификатором.
+    return post_id
+
+
+def _get_post_author(cursor, post_id: str) -> int:
+    cursor.execute("SELECT author_user_id FROM posts WHERE id = %s", (post_id,))
+    row = cursor.fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return row['author_user_id']
+
+
+@app.put("/post/update")
+def update_post(body: PostUpdate, current_user_id: int = Depends(get_current_user_id)):
+    body.id = _valid_post_id(body.id)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        author = _get_post_author(cursor, body.id)
+        if author != current_user_id:
+            raise HTTPException(status_code=403, detail="Можно редактировать только свои посты")
+        cursor.execute("UPDATE posts SET text = %s WHERE id = %s", (body.text, body.id))
+        conn.commit()
+        # Инвалидация тела: лента не трогается (id и score те же).
+        feed_cache.cache_post({"id": body.id, "text": body.text, "author_user_id": str(author)})
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    return {"message": "Успешно изменен пост"}
+
+
+@app.put("/post/delete/{post_id}")
+def delete_post(post_id: str, current_user_id: int = Depends(get_current_user_id)):
+    post_id = _valid_post_id(post_id)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        author = _get_post_author(cursor, post_id)
+        if author != current_user_id:
+            raise HTTPException(status_code=403, detail="Можно удалять только свои посты")
+        cursor.execute("DELETE FROM posts WHERE id = %s", (post_id,))
+        conn.commit()
+        # Инвалидация: тело + удаление поста из лент всех друзей автора.
+        feed_cache.delete_cached_post(post_id)
+        cursor.execute("SELECT friend_id FROM friends WHERE user_id = %s", (author,))
+        friend_ids = [r['friend_id'] for r in cursor.fetchall()]
+        feed_cache.remove_post_from_feeds(conn, post_id, friend_ids)
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    return {"message": "Успешно удален пост"}
+
+
+@app.get("/post/get/{post_id}", response_model=Post)
+def get_post(post_id: str, current_user_id: int = Depends(get_current_user_id)):
+    post_id = _valid_post_id(post_id)
+    cached = feed_cache.get_cached_post(post_id)
+    if cached:
+        return Post(**cached)
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            "SELECT id::text, text, author_user_id FROM posts WHERE id = %s",
+            (post_id,)
+        )
+        row = cursor.fetchone()
+    finally:
+        cursor.close()
+        put_db_connection(conn)
+    if not row:
+        raise HTTPException(status_code=404, detail="Post not found")
+    post = {"id": row['id'], "text": row['text'], "author_user_id": str(row['author_user_id'])}
+    feed_cache.cache_post(post)
+    return Post(**post)
+
+
+@app.get("/post/feed", response_model=list[Post])
+def post_feed(
+    offset: int = Query(0, ge=0),
+    limit: int = Query(10, ge=1, le=1000),
+    current_user_id: int = Depends(get_current_user_id),
+):
+    """Лента постов друзей (последние 1000) — из Redis-кэша.
+    При промахе ключа лента лениво перестраивается из БД,
+    при недоступном Redis — SQL-fallback."""
+    conn = get_db_connection()
+    try:
+        return feed_cache.get_feed(conn, current_user_id, offset, limit)
+    finally:
+        put_db_connection(conn)
+
 
 if __name__ == "__main__":
     import uvicorn

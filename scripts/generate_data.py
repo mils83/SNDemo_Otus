@@ -122,7 +122,9 @@ if __name__ == "__main__":
     conn = psycopg2.connect(host=DB_HOST, port=5432, dbname="social_network",
                             user="postgres", password="postgres")
     cur = conn.cursor()
-    cur.execute("TRUNCATE users RESTART IDENTITY")
+    # CASCADE: с ДЗ «Лента» на users ссылаются friends/posts — при регенерации
+    # анкет дружбы и посты тоже сбрасываются (иначе FK не даёт TRUNCATE).
+    cur.execute("TRUNCATE users RESTART IDENTITY CASCADE")
     cur.execute(SQL, {"mf": MALE_FIRST_L, "ff": FEMALE_FIRST_L, "ml": MALE_LAST_L,
                       "cities": "{" + ",".join(CITIES) + "}",
                       "ints": "{" + ",".join(INTERESTS) + "}", "n": N})
