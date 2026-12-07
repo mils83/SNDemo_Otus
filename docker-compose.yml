@@ -1,33 +1,120 @@
-# ДЗ «Онлайн-обновление ленты»: PostgreSQL + Redis + FastAPI (API) +
-# RabbitMQ + воркер материализации + WebSocket-гейтвей + Prometheus/Grafana.
-# Имя проекта фиксировано (name: social), чтобы внутренний DNS реплик
-# (social-ws-1, social-worker-1, ...) не зависел от каталога запуска.
+# Единый стек: Citus-координатор и воркеры (распределённая messages),
+# Redis, RabbitMQ, API, воркер ленты, WebSocket, мониторинг.
+# Канонический запуск: docker compose --profile monitoring up -d --build.
+# Профили: scale — третий воркер для решардинга; monitoring — экспортеры,
+#          Prometheus и Grafana.
+# POSTGRES_HOST_AUTH_METHOD: trust — осознанная лабораторная настройка.
 name: social
 
 services:
-  db:
-    image: postgres:18
-    container_name: social_db
+  coordinator:
+    image: citusdata/citus:14.2.0-pg17
+    container_name: social_coordinator
+    # logical обязателен для онлайн-переноса шардов rebalancer'ом.
+    command: ["postgres", "-c", "wal_level=logical"]
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: social_network
+      POSTGRES_HOST_AUTH_METHOD: trust
     ports:
       - "5432:5432"
     volumes:
-      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./scripts/dialog_schema.sql:/docker-entrypoint-initdb.d/02-dialog.sql:ro
+      - citus_coordinator_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d social_network"]
+      # -h обязателен: без него pg_isready отвечает через unix-сокет
+      # временного сервера, который entrypoint поднимает на время initdb,
+      # и контейнер может стать healthy до завершения инициализации.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d social_network"]
       interval: 5s
       timeout: 3s
       retries: 10
+      start_period: 10s
+    depends_on:
+      worker1:
+        condition: service_healthy
+      worker2:
+        condition: service_healthy
+
+  worker1:
+    image: citusdata/citus:14.2.0-pg17
+    container_name: social_worker1
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: social_network
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - citus_worker1_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d social_network"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  worker2:
+    image: citusdata/citus:14.2.0-pg17
+    container_name: social_worker2
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: social_network
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - citus_worker2_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d social_network"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  worker3:
+    image: citusdata/citus:14.2.0-pg17
+    container_name: social_worker3
+    profiles: [scale]
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: social_network
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - citus_worker3_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d social_network"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  # Совместимость, НЕ база: psql-клиент к координатору для старых команд вида
+  # `docker compose exec db psql ...` и `docker exec social_db psql ...`.
+  # Реальная база — coordinator. Портов и volume у сервиса нет.
+  db:
+    image: postgres:17-alpine
+    container_name: social_db
+    entrypoint: ["sleep"]
+    command: ["infinity"]
+    environment:
+      PGHOST: coordinator
+      PGUSER: postgres
+      PGPASSWORD: postgres
+      PGDATABASE: social_network
+    depends_on:
+      coordinator:
+        condition: service_healthy
 
   redis:
     image: redis:7-alpine
     container_name: social_redis
     # Кэш эфемерный: без persistence рестарт контейнера даёт холодный кэш,
-    # ленты лениво перестраиваются из БД. Иначе после рестарта вернулись бы
-    # устаревшие «тёплые» ключи, пропущенные fan-out'ом во время простоя.
+    # ленты лениво перестраиваются из БД.
     command: ["redis-server", "--save", "", "--appendonly", "no"]
     ports:
       - "6379:6379"
@@ -35,8 +122,7 @@ services:
   rabbitmq:
     image: rabbitmq:3-management
     container_name: social_rabbitmq
-    # Лабораторные креды стенда (как postgres/postgres); guest не пускает
-    # подключения из других контейнеров.
+    # Лабораторные креды стенда; guest не пускает из других контейнеров.
     environment:
       RABBITMQ_DEFAULT_USER: social
       RABBITMQ_DEFAULT_PASS: social
@@ -60,21 +146,24 @@ services:
     build: .
     container_name: social_app
     environment:
-      DB_HOST: db
+      # Один пул к координатору Citus; читающих реплик в этом стенде нет.
+      DB_HOST: coordinator
       DB_PORT: 5432
       DB_NAME: social_network
       DB_USER: postgres
       DB_PASSWORD: postgres
+      REPLICA_URLS: ""
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: amqp://social:social@rabbitmq:5672/
     ports:
       - "8000:8000"
     volumes:
-      # Скрипты ДЗ живут рядом с кодом и запускаются внутри контейнера:
-      # docker compose exec app python scripts/<script>.py
+      # Скрипты и тесты ДЗ живут рядом с кодом и запускаются в контейнере:
+      # docker compose exec app python scripts/<script>.py / pytest tests/
       - ./scripts:/app/scripts
+      - ./tests:/app/tests
     depends_on:
-      db:
+      coordinator:
         condition: service_healthy
       redis:
         condition: service_started
@@ -83,21 +172,21 @@ services:
 
   worker:
     build: .
-    # Не фиксируем container_name: worker масштабируется (--scale worker=N),
-    # реплики получают имена social-worker-1..N и DNS внутри сети.
+    # Без container_name: масштабируется (--scale worker=N).
     command: ["python", "feed_worker.py"]
     environment:
-      DB_HOST: db
+      DB_HOST: coordinator
       DB_PORT: 5432
       DB_NAME: social_network
       DB_USER: postgres
       DB_PASSWORD: postgres
+      REPLICA_URLS: ""
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: amqp://social:social@rabbitmq:5672/
     volumes:
       - ./scripts:/app/scripts
     depends_on:
-      db:
+      coordinator:
         condition: service_healthy
       redis:
         condition: service_started
@@ -106,8 +195,7 @@ services:
 
   ws:
     build: .
-    # WebSocket-гейтвей: stateless, масштабируется (--scale ws=3),
-    # порты публикуются диапазоном 8001-8003.
+    # Без container_name: масштабируется (--scale ws=3), порты 8001-8003.
     command: ["uvicorn", "ws_gateway:app", "--host", "0.0.0.0", "--port", "8000"]
     environment:
       RABBITMQ_URL: amqp://social:social@rabbitmq:5672/
@@ -117,17 +205,61 @@ services:
       rabbitmq:
         condition: service_healthy
 
+  exporter-coordinator:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    profiles: [monitoring]
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres@coordinator:5432/social_network?sslmode=disable"
+    depends_on:
+      coordinator:
+        condition: service_healthy
+
+  exporter-worker1:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    profiles: [monitoring]
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres@worker1:5432/social_network?sslmode=disable"
+    depends_on:
+      worker1:
+        condition: service_healthy
+
+  exporter-worker2:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    profiles: [monitoring]
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres@worker2:5432/social_network?sslmode=disable"
+    depends_on:
+      worker2:
+        condition: service_healthy
+
+  # Живёт вместе с worker3 под профилем scale; при monitoring-only worker3
+  # в targets Prometheus ожидаемо down (воркера нет).
+  exporter-worker3:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    profiles: [scale]
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres@worker3:5432/social_network?sslmode=disable"
+    depends_on:
+      worker3:
+        condition: service_healthy
+
   prometheus:
     image: prom/prometheus:v3.16.0
+    container_name: social_prometheus
     profiles: [monitoring]
     ports:
       - "9090:9090"
     volumes:
-      - ./monitoring/prometheus.online-feed.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       # named volume: bind-каталог docker создал бы от root, а prometheus
       # работает под nobody и не смог бы писать TSDB.
       - prometheus_data:/prometheus
     depends_on:
+      - exporter-coordinator
+      - exporter-worker1
+      - exporter-worker2
+      # Чтобы `up -d prometheus` поднимал и источники метрик приложений,
+      # а не только экспортеры БД.
       - rabbitmq
       - app
       - worker
@@ -135,6 +267,7 @@ services:
 
   grafana:
     image: grafana/grafana:13.3.2
+    container_name: social_grafana
     profiles: [monitoring]
     ports:
       - "3000:3000"
@@ -148,6 +281,10 @@ services:
       - prometheus
 
 volumes:
+  citus_coordinator_data:
+  citus_worker1_data:
+  citus_worker2_data:
+  citus_worker3_data:
   rabbitmq_data:
   prometheus_data:
   grafana_data:
