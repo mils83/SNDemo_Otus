@@ -77,6 +77,27 @@ def test_materialize_post_raises_redis_error(monkeypatch):
         raise AssertionError("RedisError должен пробрасываться, а не подавляться")
 
 
+def test_materialize_post_caches_string_author(monkeypatch):
+    import json
+
+    import feed_cache
+
+    captured = {}
+
+    class FakeRedis:
+        def set(self, key, value):
+            captured[key] = value
+
+    monkeypatch.setattr(feed_cache, "get_redis", lambda: FakeRedis())
+    monkeypatch.setattr(feed_cache, "_zadd_warm",
+                        lambda keys, members: captured.setdefault("zadd", (keys, members)))
+    feed_cache.materialize_post({"id": "p", "text": "t", "author_user_id": 129, "seq": 5}, [1])
+    body = json.loads(captured["post:p"])
+    assert body == {"id": "p", "text": "t", "author_user_id": "129"}, \
+        "тело поста в кэше должно быть в API-формате (author_user_id строкой)"
+    assert captured["zadd"] == (["feed:1"], {"p": 5})
+
+
 class _FakeCursor:
     def __init__(self):
         self.executed = []

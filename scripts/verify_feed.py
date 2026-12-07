@@ -11,6 +11,7 @@ PASS/FAIL по каждому сценарию, exit 1 при любом FAIL.
 import os
 import subprocess
 import sys
+import time
 import traceback
 import uuid
 
@@ -164,6 +165,19 @@ def _feed(token: str, query: str = "") -> list:
     return r.json()
 
 
+def _wait_feed(token: str, predicate, timeout: float = 10.0, query: str = "") -> list:
+    """Отложенная материализация (ДЗ «Онлайн-обновление»): поллинг ленты
+    до выполнения условия; по таймауту возвращается последний ответ."""
+    deadline = time.monotonic() + timeout
+    while True:
+        feed = _feed(token, query)
+        if predicate(feed):
+            return feed
+        if time.monotonic() > deadline:
+            return feed
+        time.sleep(0.2)
+
+
 def scenario_feed_basic():
     s = uuid.uuid4().hex[:8]
     a_id, a_tok = register(f"a_{s}")
@@ -175,12 +189,12 @@ def scenario_feed_basic():
     ids = [_make_post(b_tok, f"пост B {i}") for i in range(3)]
     own_id = _make_post(a_tok, "пост A")
 
-    feed = _feed(a_tok)
+    feed = _wait_feed(a_tok, lambda f: [p["id"] for p in f] == list(reversed(ids)))
     assert [p["id"] for p in feed] == list(reversed(ids)), "новые сверху, только посты друга"
     assert all(p["author_user_id"] == str(b_id) for p in feed)
     assert own_id not in [p["id"] for p in feed], "свои посты в свою ленту не попадают"
 
-    feed_c = _feed(c_tok)
+    feed_c = _wait_feed(c_tok, lambda f: [p["id"] for p in f] == list(reversed(ids)))
     assert [p["id"] for p in feed_c] == list(reversed(ids)), "лента C содержит посты B"
 
     page = _feed(a_tok, "?offset=1&limit=1")
@@ -199,7 +213,7 @@ def scenario_feed_invalidation():
 
     p1 = _make_post(b_tok, "оригинал")
     p2 = _make_post(b_tok, "второй")
-    assert {p["id"] for p in _feed(a_tok)} == {p1, p2}  # прогрев ленты A
+    _wait_feed(a_tok, lambda f: {p["id"] for p in f} == {p1, p2})  # прогрев ленты A
 
     # update: новый текст виден в ленте сразу
     r = client.put("/post/update", json={"id": p1, "text": "изменено"}, headers=auth(b_tok))
@@ -237,7 +251,7 @@ def scenario_cold_key():
     get_redis().flushdb()  # полный сброс кэша
 
     p3 = _make_post(b_tok, "третий")
-    feed = _feed(a_tok)
+    feed = _wait_feed(a_tok, lambda f: [p["id"] for p in f] == [p3, p2, p1])
     assert [p["id"] for p in feed] == [p3, p2, p1], \
         "холодная лента перестроена из БД целиком, а не частичным fan-out"
 
@@ -254,7 +268,7 @@ def scenario_lazy_rebuild():
     _feed(a_tok)  # прогрев
 
     get_redis().flushdb()
-    feed = _feed(a_tok)
+    feed = _wait_feed(a_tok, lambda f: [p["id"] for p in f] == list(reversed(ids)))
     assert [p["id"] for p in feed] == list(reversed(ids))
     rows = db_rows(
         "SELECT p.id::text FROM posts p JOIN friends f ON f.friend_id = p.author_user_id "
@@ -327,7 +341,7 @@ def scenario_uuid_forms():
     assert client.put(f"/friend/add/{b_id}", headers=auth(a_tok)).status_code == 200
 
     pid = _make_post(a_tok, "оригинал")
-    _feed(b_tok)  # прогрев ленты B
+    _wait_feed(b_tok, lambda f: any(p["id"] == pid for p in f))  # прогрев ленты B
 
     upper = pid.upper()
     r = client.put("/post/update", json={"id": upper, "text": "через uppercase"}, headers=auth(a_tok))
@@ -415,8 +429,10 @@ def scenario_delete_full_feed():
     assert the_1001 in {p["id"] for p in feed2}
     assert newest not in {p["id"] for p in feed2}
 
-    # Fan-out на полной ленте: обрезка держит 1000, новый пост первый.
+    # Fan-out на полной ленте: обрезка держит 1000, новый пост первый
+    # (fan-out отложенный — ждём его поллингом).
     p_new = _make_post(b_tok, "свежий")
+    _wait_feed(a_tok, lambda f: bool(f) and f[0]["id"] == p_new, query="?limit=1")
     assert get_redis().zcard(f"feed:{a_id}") == 1000, "fan-out обрезка на полной ленте"
     assert _feed(a_tok, "?limit=1")[0]["id"] == p_new
 
@@ -449,7 +465,7 @@ def scenario_unfriend_full_feed():
     c_new = [_make_post(c_tok, f"C new {i}") for i in range(10)]
     subprocess.run([sys.executable, "scripts/rebuild_feeds.py", "--user-id", str(a_id)], check=True)
 
-    feed = _feed(a_tok, "?limit=1000")
+    feed = _wait_feed(a_tok, lambda f: len(f) == 1000, query="?limit=1000")
     assert len(feed) == 1000
     assert set(c_new) <= {p["id"] for p in feed}
     assert not (set(c_old) & {p["id"] for p in feed}), "старые посты C вытеснены"
@@ -459,6 +475,57 @@ def scenario_unfriend_full_feed():
     feed2 = _feed(a_tok, "?limit=1000")
     assert {p["id"] for p in feed2} == set(c_old) | set(c_new), \
         "после unfriend поднялись вытесненные посты C"
+
+
+def scenario_stale_event_update():
+    """Позднее событие create не перезаписывает свежий текст (update).
+
+    Воркер перечитывает пост из БД при обработке: сообщение payload
+    совещательный, источник правды — PostgreSQL."""
+    from mq import publish_post_created
+
+    s = uuid.uuid4().hex[:8]
+    a_id, a_tok = register(f"a_{s}")
+    b_id, b_tok = register(f"b_{s}")
+    assert client.put(f"/friend/add/{b_id}", headers=auth(a_tok)).status_code == 200
+
+    pid = _make_post(b_tok, "оригинал")
+    _wait_feed(a_tok, lambda f: any(p["id"] == pid for p in f))
+
+    r = client.put("/post/update", json={"id": pid, "text": "новый"}, headers=auth(b_tok))
+    assert r.status_code == 200
+    # Имитация «позднего» события create с устаревшим текстом.
+    assert publish_post_created(pid, "оригинал", b_id) is True
+
+    feed = _wait_feed(a_tok, lambda f: any(p["id"] == pid for p in f))
+    texts = {p["id"]: p["text"] for p in feed}
+    assert texts[pid] == "новый", "позднее событие перезаписало свежий текст"
+    r = client.get(f"/post/get/{pid}", headers=auth(a_tok))
+    assert r.json()["text"] == "новый", "тело поста в кэше устарело"
+
+
+def scenario_stale_event_delete():
+    """Позднее событие create не воскрешает удалённый пост."""
+    from mq import publish_post_created
+
+    s = uuid.uuid4().hex[:8]
+    a_id, a_tok = register(f"a_{s}")
+    b_id, b_tok = register(f"b_{s}")
+    assert client.put(f"/friend/add/{b_id}", headers=auth(a_tok)).status_code == 200
+
+    pid = _make_post(b_tok, "на удаление")
+    _wait_feed(a_tok, lambda f: any(p["id"] == pid for p in f))
+
+    r = client.put(f"/post/delete/{pid}", headers=auth(b_tok))
+    assert r.status_code == 200
+    # Имитация «позднего» события create уже удалённого поста.
+    assert publish_post_created(pid, "на удаление", b_id) is True
+
+    time.sleep(3.0)
+    assert not any(p["id"] == pid for p in _feed(a_tok)), \
+        "удалённый пост воскрес в ленте после позднего события"
+    r = client.get(f"/post/get/{pid}", headers=auth(a_tok))
+    assert r.status_code == 404, "удалённый пост воскрес в кэше тел"
 
 
 SCENARIOS = [
@@ -475,6 +542,8 @@ SCENARIOS = [
     ("scenario_sql_cap", scenario_sql_cap),
     ("scenario_delete_full_feed", scenario_delete_full_feed),
     ("scenario_unfriend_full_feed", scenario_unfriend_full_feed),
+    ("scenario_stale_event_update", scenario_stale_event_update),
+    ("scenario_stale_event_delete", scenario_stale_event_delete),
 ]
 
 

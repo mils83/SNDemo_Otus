@@ -139,11 +139,13 @@ def materialize_post(post: dict, friend_ids: list) -> None:
     """Материализация поста в ленты для воркера очереди (в отличие от
     best-effort fanout_post ОШИБКИ ПРОБРАСЫВАЮТСЯ: warm-ключ, пропустивший
     пост, сам не перестроится — ленивое чтение срабатывает только при
-    отсутствии ключа). post должен содержать seq (воркер берёт его из БД)."""
+    отсутствии ключа). post должен содержать seq (воркер берёт его из БД).
+    Тело кэшируется в API-формате (_row_to_post: author_user_id строкой)."""
     if not friend_ids:
         return
-    get_redis().set(_post_key(post['id']), json.dumps(post, ensure_ascii=False))
-    _zadd_warm([_feed_key(u) for u in friend_ids], {post['id']: post['seq']})
+    body = _row_to_post(post)
+    get_redis().set(_post_key(body['id']), json.dumps(body, ensure_ascii=False))
+    _zadd_warm([_feed_key(u) for u in friend_ids], {body['id']: post['seq']})
 
 
 def remove_post_from_feeds(conn, post_id: str, friend_ids: list) -> None:
