@@ -53,13 +53,17 @@
     {
       "id": 4,
       "type": "timeseries",
-      "title": "Deliver rate по очередям (msg/s)",
+      "title": "Deliver rate (msg/s, глобально)",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
-          "expr": "sum by (queue) (rate(rabbitmq_queue_messages_delivered_total{queue=~\"feed.*\"}[1m]))",
-          "legendFormat": "{{queue}}"
+          "expr": "sum(rate(rabbitmq_global_messages_delivered_total[1m]))",
+          "legendFormat": "delivered"
+        },
+        {
+          "expr": "sum(rate(rabbitmq_global_messages_acknowledged_total[1m]))",
+          "legendFormat": "acknowledged"
         }
       ],
       "fieldConfig": { "defaults": { "unit": "ops" }, "overrides": [] }
