@@ -1,25 +1,28 @@
-# Социальная сеть: базовый скелет (ДЗ)
+# Социальная сеть: учебный проект (ДЗ)
 
-Приложение - монолит на FastAPI, база данных - PostgreSQL. С базой оно работает через драйвер `psycopg2`, без ORM.
+Приложение — монолит на FastAPI, база данных — PostgreSQL. С базой оно работает через
+драйвер `psycopg2`, без ORM.
 
 ## Требования
 
 - Docker и Docker Compose
-- Python 3.10+
+- Python 3.10+ — если запускаете приложение без Docker
 
 ## Запуск приложения
 
-### 1. Стек в Docker
+### Стек в Docker
 
 Команды выполняются из корня проекта.
 
-Обычный запуск, без реплик:
+Основной стек — PostgreSQL, Redis и приложение:
 
 ```bash
-docker-compose up -d --build
+docker compose up -d --build
 ```
 
-Поднимается весь стек: PostgreSQL на `localhost:5432` (скрипт инициализации выполнится автоматически), Redis на `localhost:6379` и приложение на `http://localhost:8000`. Для ДЗ «Лента» этого достаточно - подробности в разделе ниже.
+PostgreSQL поднимается на `localhost:5432` (скрипт `init.sql` выполнится автоматически),
+Redis — на `localhost:6379`, приложение — на `http://localhost:8000`, Swagger UI —
+на `http://localhost:8000/docs`. Этого достаточно для ДЗ «Лента».
 
 Кластер с двумя репликами:
 
@@ -27,34 +30,23 @@ docker-compose up -d --build
 docker compose -f docker-compose.replication.yml up -d
 ```
 
-Структура кластера:
-
 - мастер `social_master:5432`;
-- streaming-реплики:
-  - `social_replica1:5433` (`replica_a`);
-  - `social_replica2:5434` (`replica_b`).
+- streaming-реплики: `social_replica1:5433` (`replica_a`) и `social_replica2:5434` (`replica_b`).
 
-В кластерных compose-файлах включены `POSTGRES_HOST_AUTH_METHOD: trust` и trust-доступ для роли `replicator`. Это осознанная настройка для лабораторной. В реальном окружении так делать нельзя: нужны SCRAM и отдельный `pg_hba`.
+В кластерных compose-файлах включены `POSTGRES_HOST_AUTH_METHOD: trust` и trust-доступ для
+роли `replicator`. Для лабораторной это осознанное упрощение; в реальном окружении нужны
+SCRAM и отдельный `pg_hba`.
 
-Приложение будет доступно по адресу `http://localhost:8000`, документация Swagger UI - по адресу `http://localhost:8000/docs`.
-
-### 2. Зависимости Python
-
-Если запускаете приложение локально, поставьте зависимости. Лучше в виртуальном окружении:
+### Зависимости и локальный запуск
 
 ```bash
 python -m venv venv
 source venv/bin/activate  # для Windows: venv\Scripts\activate
 pip install -r requirements.txt
-```
-
-### 3. Запуск приложения
-
-```bash
 python main.py
 ```
 
-В режиме кластера с двумя репликами:
+С двумя репликами:
 
 ```bash
 DB_HOST='localhost' REPLICA_URLS='localhost:5433,localhost:5434' venv/Scripts/python.exe main.py
@@ -62,28 +54,28 @@ DB_HOST='localhost' REPLICA_URLS='localhost:5433,localhost:5434' venv/Scripts/py
 
 ## ДЗ «Лента постов от друзей» (кэширование)
 
-Лента постов друзей - последние 1000, новые сверху - собирается и хранится в Redis, а читается из кэша. Новый пост сразу расходится по лентам друзей автора (fan-out). Кэш инвалидируется на все события: создание, обновление и удаление поста, добавление и удаление друга. Если ключа ленты нет, она перестраивается из БД лениво; кроме того, есть скрипт для явной перестройки.
+Лента друзей — последние 1000 постов, новые сверху — собирается и хранится в Redis, а
+читается из кэша. При создании поста он сразу расходится по лентам друзей (fan-out).
+Кэш инвалидируется на все события: создание, обновление и удаление поста, добавление и
+удаление друга. Если ключа ленты нет, она перестраивается из БД лениво; кроме того, есть
+скрипт для явной перестройки. Подробности и замеры — в
+[отчёте](docs/reports/report_feed.md).
 
-Запуск - `docker-compose up -d --build`: поднимаются db, redis и app (см. выше). Служебные скрипты выполняются внутри контейнера приложения:
+Служебные скрипты выполняются внутри контейнера приложения:
 
 ```bash
-# тестовые данные (1 млн анкет, дружбы и посты из posts.txt Otus)
+# тестовые данные: 1 млн анкет, дружбы и посты из posts.txt Otus
 docker compose exec app python scripts/generate_data.py
 docker compose exec app python scripts/generate_posts.py --users 1000 --friends 10
 
 # перестройка кэшей лент из БД
 docker compose exec app python scripts/rebuild_feeds.py [--user-id N]
 
-# сквозная верификация (13 сценариев: инвалидация, холодный ключ, лимит 1000,
-# формы UUID, граница 1000 в SQL-fallback, удаление на полной ленте).
-# ВНИМАНИЕ: скрипт очищает Redis (FLUSHDB) - только для тестового контура.
-docker compose exec app python scripts/verify_feed.py
-
 # замер «лента из кэша vs SQL»
 docker compose exec app python scripts/measure_feed.py --requests 200
 ```
 
-Новые эндпоинты (Bearer JWT, Swagger UI: `http://localhost:8000/docs`):
+Эндпоинты (Bearer JWT, Swagger UI: `http://localhost:8000/docs`):
 
 - `PUT /friend/add/{user_id}` (алиас `/friend/set/{user_id}`)
 - `PUT /friend/delete/{user_id}`
@@ -93,71 +85,27 @@ docker compose exec app python scripts/measure_feed.py --requests 200
 - `GET /post/get/{id}`
 - `GET /post/feed?offset=0&limit=10`
 
-`init.sql` создаёт таблицы `friends` и `posts` только на свежем volume. Если база осталась от предыдущих ДЗ, примените идемпотентную миграцию:
+`init.sql` создаёт таблицы `friends` и `posts` только на свежем volume. Если база осталась
+от предыдущих ДЗ, примените идемпотентную миграцию:
 
 ```bash
 docker compose exec -T db psql -U postgres -d social_network < scripts/feed_schema.sql
 ```
 
-Redis работает без persistence. После рестарта контейнера кэш пустой, и ленты перестраиваются из БД лениво или скриптом `rebuild_feeds.py`.
+Redis работает без persistence: после рестарта контейнера кэш пустой, и ленты
+перестраиваются из БД лениво или скриптом `rebuild_feeds.py`.
 
-При запуске приложения вне Docker (`python main.py`) PostgreSQL и Redis должны быть доступны. По умолчанию приложение использует `localhost:5432` и `redis://localhost:6379/0`; адреса переопределяются переменными окружения `DB_HOST` и `REDIS_URL`.
-
-## ДЗ «Лента постов от друзей» (кэширование)
-
-Лента постов друзей (последние 1000, новые сверху) формируется и хранится
-в Redis и читается из кэша; при записи поста он рассылается в ленты друзей
-(fan-out), инвалидация — на все события (create/update/delete поста,
-add/delete друга). Перестройка кэшей из БД — ленивая при промахе и явная
-скриптом. Отчёт: [docs/reports/report_feed.md](docs/reports/report_feed.md).
-
-Запуск — `docker-compose up -d --build` (стек db + redis + app, см. выше).
-Служебные скрипты выполняются внутри контейнера приложения:
-
-```bash
-# тестовые данные (1 млн анкет + дружбы и посты из posts.txt Otus)
-docker compose exec app python scripts/generate_data.py
-docker compose exec app python scripts/generate_posts.py --users 1000 --friends 10
-
-# перестройка кэшей лент из БД
-docker compose exec app python scripts/rebuild_feeds.py [--user-id N]
-
-# сквозная верификация (13 сценариев: инвалидация, холодный ключ, лимит 1000,
-# формы UUID, граница 1000 в SQL-fallback, удаление на полной ленте).
-# ВНИМАНИЕ: скрипт очищает Redis (FLUSHDB) — только для тестового контура.
-docker compose exec app python scripts/verify_feed.py
-
-# замер «лента из кэша vs SQL»
-docker compose exec app python scripts/measure_feed.py --requests 200
-```
-
-Новые endpoints (Bearer JWT, Swagger UI: `http://localhost:8000/docs`):
-`PUT /friend/add/{user_id}` (алиас `/friend/set/{user_id}`),
-`PUT /friend/delete/{user_id}`, `POST /post/create`, `PUT /post/update`,
-`PUT /post/delete/{id}`, `GET /post/get/{id}`,
-`GET /post/feed?offset=0&limit=10`.
-
-`init.sql` создаёт таблицы `friends`/`posts` только на свежем volume. Если база
-осталась от предыдущих ДЗ, примените идемпотентную миграцию:
-
-```bash
-docker compose exec -T db psql -U postgres -d social_network < scripts/feed_schema.sql
-```
-
-Redis работает без persistence — рестарт контейнера даёт холодный кэш, ленты
-перестраиваются из БД лениво (или скриптом `rebuild_feeds.py`).
-
-При запуске приложения вне Docker (`python main.py`) нужны доступные
-PostgreSQL и Redis; по умолчанию используются `localhost:5432` и
-`redis://localhost:6379/0` (переопределяются env `DB_HOST`, `REDIS_URL`).
+При запуске вне Docker (`python main.py`) PostgreSQL и Redis должны быть доступны на
+`localhost:5432` и `redis://localhost:6379/0`; адреса переопределяются переменными
+окружения `DB_HOST` и `REDIS_URL`.
 
 ## ДЗ «Масштабируемая подсистема диалогов» (Citus)
 
-Личные сообщения хранятся в распределённой таблице `messages` на кластере
-Citus (координатор + 2 воркера, 8 шардов по ключу `dialog_id` — отсортированной
-паре пользователей). Запись и чтение диалога — single-shard запросы, третий
-воркер (`profile: scale`) позволяет показать решардинг без даунтайма под
-нагрузкой. Отчёт с таблицами, графиками и скриншотами Grafana:
+Личные сообщения хранятся в распределённой таблице `messages` на кластере Citus
+(координатор + 2 воркера, 8 шардов по ключу `dialog_id` — отсортированной паре
+пользователей). Запись и чтение диалога — single-shard запросы, третий воркер
+(`profile: scale`) позволяет показать решардинг без даунтайма под нагрузкой. Отчёт с
+таблицами, графиками и скриншотами Grafana:
 [docs/reports/report_dialog.md](docs/reports/report_dialog.md).
 
 ```bash
@@ -168,22 +116,22 @@ docker compose -f docker-compose.citus.yml up -d --build
 docker compose -f docker-compose.citus.yml --profile scale --profile monitoring up -d --build
 ```
 
-Свежий volume инициализируется `init.sql` и `scripts/dialog_schema.sql`
-автоматически. Для существующего volume идемпотентная схема применяется вручную:
+Свежий volume инициализируется `init.sql` и `scripts/dialog_schema.sql` автоматически. Для
+существующего volume идемпотентная схема применяется вручную:
 
 ```bash
 docker compose -f docker-compose.citus.yml exec -T coordinator \
   psql -U postgres -d social_network < scripts/dialog_schema.sql
 ```
 
-Endpoints (Bearer JWT; Swagger UI: `http://localhost:8000/docs`):
+Эндпоинты (Bearer JWT; Swagger UI: `http://localhost:8000/docs`):
 
-- `POST /dialog/{user_id}/send`, body `{"text": "..."}` — отправить сообщение;
-  400 — самому себе, 404 — получатель не найден.
-- `GET /dialog/{user_id}/list` — диалог с пользователем, хронологически:
-  массив `{"from": str, "to": str, "text": str}`; пустой диалог — `[]`.
+- `POST /dialog/{user_id}/send`, body `{"text": "..."}` — отправить сообщение; 400 — самому
+  себе, 404 — получатель не найден.
+- `GET /dialog/{user_id}/list` — диалог с пользователем, хронологически: массив
+  `{"from": str, "to": str, "text": str}`; пустой диалог — `[]`.
 
-Тесты (внутри контейнера `app`, там смонтированы `tests/`):
+Тесты запускаются внутри контейнера `app` (там смонтированы `tests/`):
 
 ```bash
 docker compose -f docker-compose.citus.yml exec app python -m pytest tests/ -v
@@ -206,8 +154,8 @@ docker compose -f docker-compose.citus.yml exec app \
 docker compose -f docker-compose.citus.yml exec app \
   python scripts/lady_gaga_stats.py --messages 20 --out scripts/data/lady_gaga.json
 
-# графики в scripts/data/img/ (scripts/ смонтирован в контейнер; окно
-# ребаланса берётся из summary, JSON Леди Гаги — из шага выше)
+# графики в scripts/data/img/ (окно ребаланса берётся из summary,
+# JSON Леди Гаги — из шага выше)
 docker compose -f docker-compose.citus.yml exec app \
   python scripts/plot_report.py --load scripts/data/reshard_load.csv \
   --summary scripts/data/reshard_summary.json \
@@ -215,30 +163,29 @@ docker compose -f docker-compose.citus.yml exec app \
   --lady-json scripts/data/lady_gaga.json --outdir scripts/data/img/
 ```
 
-Мониторинг: Prometheus — `http://localhost:9090`, Grafana —
-`http://localhost:3000` (вход `admin/admin`), дашборд `Citus cluster`.
+Мониторинг: Prometheus — `http://localhost:9090`, Grafana — `http://localhost:3000`
+(вход `admin/admin`), дашборд `Citus cluster`.
 
-`POSTGRES_HOST_AUTH_METHOD: trust`, пароли `postgres/postgres` и `admin/admin`
-у Grafana — осознанные лабораторные упрощения, как и в replication-стеке; в
-реальном окружении нужны SCRAM и секреты. У всех узлов включён
-`wal_level=logical` — обязательное условие онлайн-переноса шардов rebalancer'ом.
+`POSTGRES_HOST_AUTH_METHOD: trust`, пароли `postgres/postgres` и `admin/admin` у Grafana —
+осознанные лабораторные упрощения, как и в replication-стеке; в реальном окружении нужны
+SCRAM и секреты. У всех узлов включён `wal_level=logical` — обязательное условие
+онлайн-переноса шардов rebalancer'ом.
 
 ## ДЗ «Онлайн-обновление ленты» (WebSocket + RabbitMQ)
 
-Fan-out ленты стал отложенным: `POST /post/create` пишет пост в PostgreSQL и
-публикует событие в RabbitMQ; отдельный воркер материализует Redis-ленты друзей
-и рассылает per-user события; отдельный WebSocket-сервис доставляет их
-подписчикам канала `/post/feed/posted` (спецификация `asyncapi.json` Otus,
-сообщение `{postId, postText, author_user_id}`, авторизация — Bearer JWT от
-`/login`). Доставка только целевым пользователям: topic-обменник `ws.events`
-и routing key `post.<user_id>`, exclusive auto-delete очередь на каждое
-соединение. «Эффект Леди Гаги»: у автора больше 500 друзей — fan-out режется
-на чанки по 100 друзей и разбирается несколькими воркерами параллельно.
-Если RabbitMQ недоступен, API не падает: публикация откатывается на прежний
-синхронный fan-out.
+Пост больше не рассылается по лентам в обработчике запроса. `POST /post/create` сохраняет
+его в PostgreSQL и публикует событие в RabbitMQ; отдельный воркер материализует ленты
+друзей, а отдельный WebSocket-сервис доставляет уведомления подписчикам канала
+`/post/feed/posted`. Формат сообщения — по `asyncapi.json` Otus:
+`{postId, postText, author_user_id}`, авторизация — Bearer JWT от `/login`.
+
+Событие получают только друзья автора: topic-обменник `ws.events`, routing key
+`post.<user_id>`, отдельная очередь на каждое соединение. Если у автора больше 500 друзей,
+fan-out режется на чанки по 100 и разбирается несколькими воркерами параллельно. Когда
+RabbitMQ недоступен, API переходит на прежний синхронный fan-out, а не отвечает ошибкой.
 
 ```bash
-# весь стек, включая мониторинг (Prometheus + Grafana)
+# весь стек, включая Prometheus и Grafana
 docker compose --profile monitoring up -d --build
 
 # масштабирование WS-сервиса и воркеров
@@ -250,32 +197,29 @@ docker compose up -d --scale ws=3 --scale worker=4
 | app (REST API) | http://localhost:8000 | FastAPI, Swagger UI `/docs` |
 | ws (WebSocket) | ws://localhost:8001-8003/post/feed/posted | канал обновления ленты |
 | rabbitmq | localhost:5672, UI http://localhost:15672 | брокер (social/social) |
-| prometheus | http://localhost:9090 | метрики брокера/API/воркера/WS |
+| prometheus | http://localhost:9090 | метрики брокера, API, воркера и WS |
 | grafana | http://localhost:3000 (admin/admin) | дашборд «Online feed» |
 
-WebSocket-подключение (заголовок handshake):
+При подключении к WebSocket передайте токен в заголовке handshake:
 
 ```
 Authorization: Bearer <access_token>
 ```
 
-Служебные скрипты выполняются внутри контейнера приложения (их дефолты
-рассчитаны на имена сервисов compose: `API_URL=http://localhost:8000`,
-`WS_URL=ws://ws:8000/post/feed/posted`). При запуске скриптов вне Docker
-задайте их явно: `API_URL=http://localhost:8000` и
+Скрипты запускаются внутри контейнера `app`; их дефолты рассчитаны на имена сервисов
+compose (`API_URL=http://localhost:8000`, `WS_URL=ws://ws:8000/post/feed/posted`). Вне
+Docker задайте их явно: `API_URL=http://localhost:8000` и
 `WS_URL=ws://localhost:8001/post/feed/posted`.
 
-Служебные скрипты выполняются внутри контейнера приложения:
-
 ```bash
-# сквозная проверка доставки (B/C получают событие, D — нет; две вкладки;
-# offline-клиент; невалидный токен)
+# сквозная проверка доставки: B/C получают событие, D — нет; две вкладки;
+# offline-клиент; невалидный токен
 docker compose exec app python scripts/verify_ws.py
 
 # проверка ленты с учётом отложенного fan-out и «поздних» событий (15 сценариев)
 docker compose exec app python scripts/verify_feed.py
 
-# замер chunked fan-out селебрити (запустить дважды с разным числом воркеров)
+# замер chunked fan-out селебрити: прогон на 1 и на 4 воркерах
 docker compose up -d --scale worker=1 worker
 docker compose exec app python scripts/lady_gaga_fanout.py --friends 30000 --worker-replicas 1 --out scripts/data/lady_gaga_1.json
 docker compose up -d --scale worker=4 worker
@@ -294,14 +238,19 @@ docker compose exec app python scripts/plot_online_feed.py \
   --outdir scripts/data/img/
 ```
 
-Проверка fallback: `docker compose stop rabbitmq`, затем
-`docker compose exec app python scripts/verify_ws.py --expect-fallback`
-(пост создаётся, лента обновляется синхронно), потом `docker compose start rabbitmq`.
+Проверка fallback: остановите брокер, запустите `verify_ws.py --expect-fallback`, затем
+верните брокер. Пост создаётся, лента обновляется синхронно.
 
-Лабораторные упрощения, как и в прошлых ДЗ: креды RabbitMQ `social/social` и
-Grafana `admin/admin` заданы в compose. Первый запуск на новом хосте: если
-каталоги `monitoring/` смонтировались с правами без read для контейнеров
-(`permission denied` в логах Grafana), выполните `chmod -R a+rX monitoring`.
+```bash
+docker compose stop rabbitmq
+docker compose exec app python scripts/verify_ws.py --expect-fallback
+docker compose start rabbitmq
+```
+
+Лабораторные упрощения, как и в прошлых ДЗ: креды RabbitMQ `social/social` и Grafana
+`admin/admin` заданы в compose. Если после первого запуска на новом хосте Grafana пишет
+`permission denied` при чтении провижининга, выдайте доступ к каталогам:
+`chmod -R a+rX monitoring`.
 
 Отчёт с замерами, графиками и описанием масштабирования RabbitMQ:
 [docs/reports/report_online_feed.md](docs/reports/report_online_feed.md).
@@ -309,6 +258,6 @@ Grafana `admin/admin` заданы в compose. Первый запуск на н
 ## Тестирование через Postman
 
 1. Импортируйте файл `postman_collection.json` в Postman.
-2. Выполните запрос **"1. Register User"** - он создаст анкету.
-3. Выполните запрос **"2. Login"**. Скрипт в Postman сам сохранит полученный токен в переменные коллекции.
+2. Выполните запрос **"1. Register User"** — он создаст анкету.
+3. Выполните запрос **"2. Login"**. Скрипт в Postman сохранит полученный токен в переменные коллекции.
 4. Выполните запрос **"3. Get User by ID"**, чтобы посмотреть анкету. Bearer-токен подставится в заголовки автоматически.
