@@ -1,0 +1,3 @@
+# Зависимости для тестов и служебных скриптов ДЗ (боевой requirements.txt не меняется).
+# httpx и matplotlib уже в requirements.txt.
+pytest==9.2.0

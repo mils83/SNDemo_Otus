@@ -1,0 +1,208 @@
+# ДЗ «Масштабируемая подсистема диалогов»: стенд Citus.
+# Координатор держит users/friends/posts/write_test как локальные таблицы
+# (тот же init.sql), messages распределена по воркерам (scripts/dialog_schema.sql).
+# Профили: scale — третий воркер для демонстрации решардинга;
+#          monitoring — exporters + Prometheus + Grafana (добавляется позже).
+# POSTGRES_HOST_AUTH_METHOD: trust — осознанная лабораторная настройка
+# (как в replication-стеке), в реальном окружении использовать нельзя.
+services:
+  coordinator:
+    image: citusdata/citus:14.2.0-pg17
+    container_name: social_citus_coordinator
+    # logical обязателен для переноса шардов rebalancer'ом (решардинг без даунтайма).
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: social_network
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./scripts/dialog_schema.sql:/docker-entrypoint-initdb.d/02-dialog.sql:ro
+      - citus_coordinator_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d social_network"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    depends_on:
+      worker1:
+        condition: service_healthy
+      worker2:
+        condition: service_healthy
+
+  worker1:
+    image: citusdata/citus:14.2.0-pg17
+    container_name: social_citus_worker1
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: social_network
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - citus_worker1_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d social_network"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker2:
+    image: citusdata/citus:14.2.0-pg17
+    container_name: social_citus_worker2
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: social_network
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - citus_worker2_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d social_network"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker3:
+    image: citusdata/citus:14.2.0-pg17
+    container_name: social_citus_worker3
+    profiles: [scale]
+    command: ["postgres", "-c", "wal_level=logical"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: social_network
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - citus_worker3_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d social_network"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: social_citus_redis
+    # Кэш эфемерный (как в основном compose): без persistence рестарт даёт
+    # холодный кэш, ленты перестраиваются из БД лениво.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "6379:6379"
+
+  app:
+    build: .
+    container_name: social_citus_app
+    environment:
+      DB_HOST: coordinator
+      DB_PORT: 5432
+      DB_NAME: social_network
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      REDIS_URL: redis://redis:6379/0
+      # Читающих реплик в этом стенде нет: пустой список отключает роутинг.
+      REPLICA_URLS: ""
+    ports:
+      - "8000:8000"
+    volumes:
+      # Скрипты и тесты ДЗ живут рядом с кодом и запускаются внутри контейнера:
+      # docker compose -f docker-compose.citus.yml exec app python scripts/<script>.py
+      # docker compose -f docker-compose.citus.yml exec app pytest tests/ -v
+      - ./scripts:/app/scripts
+      - ./tests:/app/tests
+    depends_on:
+      coordinator:
+        condition: service_healthy
+      redis:
+        condition: service_started
+
+  # --------------------------------------------------------------------------
+  # Профиль monitoring: postgres_exporter на узел + Prometheus + Grafana.
+  # Лабораторные креды Grafana admin/admin (как postgres/postgres у БД).
+  # --------------------------------------------------------------------------
+  exporter-coordinator:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    container_name: social_citus_exporter_coordinator
+    profiles: [monitoring]
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres@coordinator:5432/social_network?sslmode=disable"
+    depends_on:
+      coordinator:
+        condition: service_healthy
+
+  exporter-worker1:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    container_name: social_citus_exporter_worker1
+    profiles: [monitoring]
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres@worker1:5432/social_network?sslmode=disable"
+    depends_on:
+      worker1:
+        condition: service_healthy
+
+  exporter-worker2:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    container_name: social_citus_exporter_worker2
+    profiles: [monitoring]
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres@worker2:5432/social_network?sslmode=disable"
+    depends_on:
+      worker2:
+        condition: service_healthy
+
+  # Жизненный цикл вместе с worker3 (профиль scale). Target exporter-worker3
+  # всегда присутствует в prometheus.yml, поэтому при monitoring-only он
+  # ожидаемо down (воркера нет); профиль scale поднимает воркер и exporter
+  # вместе.
+  exporter-worker3:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    container_name: social_citus_exporter_worker3
+    profiles: [scale]
+    environment:
+      DATA_SOURCE_NAME: "postgresql://postgres:postgres@worker3:5432/social_network?sslmode=disable"
+    depends_on:
+      worker3:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    container_name: social_citus_prometheus
+    profiles: [monitoring]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # named volume: bind-каталог docker создал бы от root, а prometheus
+      # работает под nobody и не смог бы писать TSDB.
+      - prometheus_data:/prometheus
+    depends_on:
+      - exporter-coordinator
+      - exporter-worker1
+      - exporter-worker2
+
+  grafana:
+    image: grafana/grafana:13.3.2
+    container_name: social_citus_grafana
+    profiles: [monitoring]
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+volumes:
+  citus_coordinator_data:
+  citus_worker1_data:
+  citus_worker2_data:
+  citus_worker3_data:
+  prometheus_data:
+  grafana_data:

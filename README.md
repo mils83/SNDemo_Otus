@@ -151,6 +151,78 @@ Redis работает без persistence — рестарт контейнер�
 PostgreSQL и Redis; по умолчанию используются `localhost:5432` и
 `redis://localhost:6379/0` (переопределяются env `DB_HOST`, `REDIS_URL`).
 
+## ДЗ «Масштабируемая подсистема диалогов» (Citus)
+
+Личные сообщения хранятся в распределённой таблице `messages` на кластере
+Citus (координатор + 2 воркера, 8 шардов по ключу `dialog_id` — отсортированной
+паре пользователей). Запись и чтение диалога — single-shard запросы, третий
+воркер (`profile: scale`) позволяет показать решардинг без даунтайма под
+нагрузкой. Отчёт с таблицами, графиками и скриншотами Grafana:
+[docs/reports/report_dialog.md](docs/reports/report_dialog.md).
+
+```bash
+# координатор + 2 воркера + redis + app (coordinator:5432, app:8000)
+docker compose -f docker-compose.citus.yml up -d --build
+
+# полный стенд: третий воркер и мониторинг
+docker compose -f docker-compose.citus.yml --profile scale --profile monitoring up -d --build
+```
+
+Свежий volume инициализируется `init.sql` и `scripts/dialog_schema.sql`
+автоматически. Для существующего volume идемпотентная схема применяется вручную:
+
+```bash
+docker compose -f docker-compose.citus.yml exec -T coordinator \
+  psql -U postgres -d social_network < scripts/dialog_schema.sql
+```
+
+Endpoints (Bearer JWT; Swagger UI: `http://localhost:8000/docs`):
+
+- `POST /dialog/{user_id}/send`, body `{"text": "..."}` — отправить сообщение;
+  400 — самому себе, 404 — получатель не найден.
+- `GET /dialog/{user_id}/list` — диалог с пользователем, хронологически:
+  массив `{"from": str, "to": str, "text": str}`; пустой диалог — `[]`.
+
+Тесты (внутри контейнера `app`, там смонтированы `tests/`):
+
+```bash
+docker compose -f docker-compose.citus.yml exec app python -m pytest tests/ -v
+```
+
+Нагрузка, снимки кластера, графики и демонстрация решардинга:
+
+```bash
+# непрерывная нагрузка send/list, CSV-метрики по секундам
+docker compose -f docker-compose.citus.yml exec app \
+  python scripts/dialog_load.py --seconds 120 --pairs 4 --out scripts/data/load.csv
+
+# решардинг: добавит worker3, запустит нагрузку, выполнит ребаланс и проверит
+# zero-errors / отсутствие потерь / размещение 3/3/2 / рост sequence.
+# Пишет summary, CSV нагрузки и снимки before/after.
+docker compose -f docker-compose.citus.yml exec app \
+  python scripts/reshard_demo.py --seconds 120 --out scripts/data/reshard_summary.json
+
+# демонстрация «эффекта Леди Гаги»: JSON {shardid: count} для графика
+docker compose -f docker-compose.citus.yml exec app \
+  python scripts/lady_gaga_stats.py --messages 20 --out scripts/data/lady_gaga.json
+
+# графики в scripts/data/img/ (scripts/ смонтирован в контейнер; окно
+# ребаланса берётся из summary, JSON Леди Гаги — из шага выше)
+docker compose -f docker-compose.citus.yml exec app \
+  python scripts/plot_report.py --load scripts/data/reshard_load.csv \
+  --summary scripts/data/reshard_summary.json \
+  --before scripts/data/stats_before.json --after scripts/data/stats_after.json \
+  --lady-json scripts/data/lady_gaga.json --outdir scripts/data/img/
+```
+
+Мониторинг: Prometheus — `http://localhost:9090`, Grafana —
+`http://localhost:3000` (вход `admin/admin`), дашборд `Citus cluster`.
+
+`POSTGRES_HOST_AUTH_METHOD: trust`, пароли `postgres/postgres` и `admin/admin`
+у Grafana — осознанные лабораторные упрощения, как и в replication-стеке; в
+реальном окружении нужны SCRAM и секреты. У всех узлов включён
+`wal_level=logical` — обязательное условие онлайн-переноса шардов rebalancer'ом.
+
 ## Тестирование через Postman
 
 1. Импортируйте файл `postman_collection.json` в Postman.
