@@ -1,3 +1,9 @@
+# ДЗ «Онлайн-обновление ленты»: PostgreSQL + Redis + FastAPI (API) +
+# RabbitMQ + воркер материализации + WebSocket-гейтвей + Prometheus/Grafana.
+# Имя проекта фиксировано (name: social), чтобы внутренний DNS реплик
+# (social-ws-1, social-worker-1, ...) не зависел от каталога запуска.
+name: social
+
 services:
   db:
     image: postgres:18
@@ -26,6 +32,28 @@ services:
     ports:
       - "6379:6379"
 
+  rabbitmq:
+    image: rabbitmq:3-management
+    container_name: social_rabbitmq
+    # Лабораторные креды стенда (как postgres/postgres); guest не пускает
+    # подключения из других контейнеров.
+    environment:
+      RABBITMQ_DEFAULT_USER: social
+      RABBITMQ_DEFAULT_PASS: social
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+      - "15692:15692"
+    volumes:
+      # management UI + встроенный prometheus-экспортер (:15692)
+      - ./monitoring/rabbitmq/enabled_plugins:/etc/rabbitmq/enabled_plugins:ro
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
   app:
     build: .
     container_name: social_app
@@ -36,6 +64,7 @@ services:
       DB_USER: postgres
       DB_PASSWORD: postgres
       REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: amqp://social:social@rabbitmq:5672/
     ports:
       - "8000:8000"
     volumes:
@@ -47,3 +76,76 @@ services:
         condition: service_healthy
       redis:
         condition: service_started
+      rabbitmq:
+        condition: service_healthy
+
+  worker:
+    build: .
+    # Не фиксируем container_name: worker масштабируется (--scale worker=N),
+    # реплики получают имена social-worker-1..N и DNS внутри сети.
+    command: ["python", "feed_worker.py"]
+    environment:
+      DB_HOST: db
+      DB_PORT: 5432
+      DB_NAME: social_network
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      REDIS_URL: redis://redis:6379/0
+      RABBITMQ_URL: amqp://social:social@rabbitmq:5672/
+    volumes:
+      - ./scripts:/app/scripts
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+
+  ws:
+    build: .
+    # WebSocket-гейтвей: stateless, масштабируется (--scale ws=3),
+    # порты публикуются диапазоном 8001-8003.
+    command: ["uvicorn", "ws_gateway:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      RABBITMQ_URL: amqp://social:social@rabbitmq:5672/
+    ports:
+      - "8001-8003:8000"
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    profiles: [monitoring]
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.online-feed.yml:/etc/prometheus/prometheus.yml:ro
+      # named volume: bind-каталог docker создал бы от root, а prometheus
+      # работает под nobody и не смог бы писать TSDB.
+      - prometheus_data:/prometheus
+    depends_on:
+      - rabbitmq
+      - app
+      - worker
+      - ws
+
+  grafana:
+    image: grafana/grafana:13.3.2
+    profiles: [monitoring]
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
+volumes:
+  rabbitmq_data:
+  prometheus_data:
+  grafana_data:
