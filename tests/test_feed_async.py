@@ -84,3 +84,9 @@ def test_publish_or_fanout_fallback(monkeypatch):
     main.publish_or_fanout(cur, {"id": "p", "text": "t", "author_user_id": 1}, 10)
     assert ("cache", "p") in calls and ("fanout", "p", [2, 3]) in calls
     assert cur.executed, "fallback должен прочитать друзей из БД"
+
+
+def test_chunking_needed():
+    from feed_worker import chunking_needed
+    assert chunking_needed(500, 500) is False
+    assert chunking_needed(501, 500) is True

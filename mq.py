@@ -76,14 +76,14 @@ def declare_topology(channel) -> None:
 
 
 def publish_json(channel, exchange: str, routing_key: str, payload: dict,
-                 mandatory: bool = False) -> None:
+                 mandatory: bool = False, headers: dict | None = None) -> None:
     """Публикация persistent JSON-сообщения."""
     channel.basic_publish(
         exchange=exchange,
         routing_key=routing_key,
         body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         properties=pika.BasicProperties(
-            content_type="application/json", delivery_mode=2,
+            content_type="application/json", delivery_mode=2, headers=headers,
         ),
         mandatory=mandatory,
     )
