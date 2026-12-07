@@ -223,6 +223,83 @@ docker compose -f docker-compose.citus.yml exec app \
 реальном окружении нужны SCRAM и секреты. У всех узлов включён
 `wal_level=logical` — обязательное условие онлайн-переноса шардов rebalancer'ом.
 
+## ДЗ «Онлайн-обновление ленты» (WebSocket + RabbitMQ)
+
+Fan-out ленты стал отложенным: `POST /post/create` пишет пост в PostgreSQL и
+публикует событие в RabbitMQ; отдельный воркер материализует Redis-ленты друзей
+и рассылает per-user события; отдельный WebSocket-сервис доставляет их
+подписчикам канала `/post/feed/posted` (спецификация `asyncapi.json` Otus,
+сообщение `{postId, postText, author_user_id}`, авторизация — Bearer JWT от
+`/login`). Доставка только целевым пользователям: topic-обменник `ws.events`
+и routing key `post.<user_id>`, exclusive auto-delete очередь на каждое
+соединение. «Эффект Леди Гаги»: у автора больше 500 друзей — fan-out режется
+на чанки по 100 друзей и разбирается несколькими воркерами параллельно.
+Если RabbitMQ недоступен, API не падает: публикация откатывается на прежний
+синхронный fan-out.
+
+```bash
+# весь стек, включая мониторинг (Prometheus + Grafana)
+docker compose --profile monitoring up -d --build
+
+# масштабирование WS-сервиса и воркеров
+docker compose up -d --scale ws=3 --scale worker=4
+```
+
+| Сервис | Адрес (локально) | Назначение |
+| --- | --- | --- |
+| app (REST API) | http://localhost:8000 | FastAPI, Swagger UI `/docs` |
+| ws (WebSocket) | ws://localhost:8001-8003/post/feed/posted | канал обновления ленты |
+| rabbitmq | localhost:5672, UI http://localhost:15672 | брокер (social/social) |
+| prometheus | http://localhost:9090 | метрики брокера/API/воркера/WS |
+| grafana | http://localhost:3000 (admin/admin) | дашборд «Online feed» |
+
+WebSocket-подключение (заголовок handshake):
+
+```
+Authorization: Bearer <access_token>
+```
+
+Служебные скрипты выполняются внутри контейнера приложения:
+
+```bash
+# сквозная проверка доставки (B/C получают событие, D — нет; две вкладки;
+# offline-клиент; невалидный токен)
+docker compose exec app python scripts/verify_ws.py
+
+# проверка ленты с учётом отложенного fan-out и «поздних» событий (15 сценариев)
+docker compose exec app python scripts/verify_feed.py
+
+# замер chunked fan-out селебрити (запустить дважды с разным числом воркеров)
+docker compose up -d --scale worker=1 worker
+docker compose exec app python scripts/lady_gaga_fanout.py --friends 30000 --worker-replicas 1 --out scripts/data/lady_gaga_1.json
+docker compose up -d --scale worker=4 worker
+docker compose exec app python scripts/lady_gaga_fanout.py --friends 30000 --worker-replicas 4 --out scripts/data/lady_gaga_4.json
+
+# замер масштабируемости WS (внутри compose-сети имена реплик social-ws-1..N)
+docker compose up -d --scale ws=1 ws
+docker compose exec app python scripts/ws_load.py --targets social-ws-1:8000 --clients 300 --posts 3 --out scripts/data/ws_1.json
+docker compose up -d --scale ws=3 ws
+docker compose exec app python scripts/ws_load.py --targets social-ws-1:8000,social-ws-2:8000,social-ws-3:8000 --clients 300 --posts 3 --out scripts/data/ws_3.json
+
+# графики замеров (PNG в scripts/data/img/, потом перенести в docs/reports/img/)
+docker compose exec app python scripts/plot_online_feed.py \
+  --lady-json-1 scripts/data/lady_gaga_1.json --lady-json-4 scripts/data/lady_gaga_4.json \
+  --ws-json-1 scripts/data/ws_1.json --ws-json-3 scripts/data/ws_3.json \
+  --outdir scripts/data/img/
+```
+
+Проверка fallback: `docker compose stop rabbitmq`, затем
+`docker compose exec app python scripts/verify_ws.py --expect-fallback`
+(пост создаётся, лента обновляется синхронно), потом `docker compose start rabbitmq`.
+
+Лабораторные упрощения, как и в прошлых ДЗ: креды RabbitMQ `social/social` и
+Grafana `admin/admin` заданы в compose. Первый запуск на новом хосте: если
+каталоги `monitoring/` смонтировались с правами без read для контейнеров
+(`permission denied` в логах Grafana), выполните `chmod -R a+rX monitoring`.
+
+Отчёт с замерами, графиками и описанием масштабирования RabbitMQ:
+[docs/reports/report_online_feed.md](docs/reports/report_online_feed.md).
+
 ## Тестирование через Postman
 
 1. Импортируйте файл `postman_collection.json` в Postman.
