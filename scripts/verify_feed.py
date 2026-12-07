@@ -521,7 +521,14 @@ def scenario_stale_event_delete():
     # Имитация «позднего» события create уже удалённого поста.
     assert publish_post_created(pid, "на удаление", b_id) is True
 
-    time.sleep(3.0)
+    # Поллинг вместо фиксированного sleep (устойчиво к загруженному стенду):
+    # ждём, пока воркер обработает позднее событие (перечитает БД и откажется).
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        r = client.get(f"/post/get/{pid}", headers=auth(a_tok))
+        if r.status_code == 404:
+            break
+        time.sleep(0.3)
     assert not any(p["id"] == pid for p in _feed(a_tok)), \
         "удалённый пост воскрес в ленте после позднего события"
     r = client.get(f"/post/get/{pid}", headers=auth(a_tok))

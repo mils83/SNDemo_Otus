@@ -184,14 +184,23 @@ async def scenario_invalid_token() -> None:
 
 async def scenario_fallback() -> None:
     """Брокер остановлен (--expect-fallback): API не падает, лента
-    материализуется синхронным fan-out."""
+    материализуется синхронным fan-out. Прогрев ленты B обязателен:
+    при тёплой ленте fallback пишет тело поста в кэш — регрессия
+    «author_user_id int» ловится именно здесь."""
     s = uuid.uuid4().hex[:8]
     a_id, a_tok = register(f"a_{s}")
     b_id, b_tok = register(f"b_{s}")
     assert client.put(f"/friend/add/{b_id}", headers=auth(a_tok)).status_code == 200
+    # Прогрев: чтение холодного ключа ленты создаёт его (rebuild из БД).
+    assert client.get("/post/feed?limit=1", headers=auth(b_tok)).status_code == 200
+
     post_id = make_post(a_tok, "fallback без брокера")
     assert await wait_feed(b_tok, post_id, FEED_TIMEOUT), \
         "при недоступном брокере fan-out обязан выполняться синхронно"
+    r = client.get(f"/post/get/{post_id}", headers=auth(b_tok))
+    assert r.status_code == 200, f"тело поста после fallback: {r.status_code}"
+    assert r.json()["text"] == "fallback без брокера", \
+        "тело поста в кэше должно быть в API-формате (author строкой)"
 
 
 def httpx_get_json(raw: str) -> dict:

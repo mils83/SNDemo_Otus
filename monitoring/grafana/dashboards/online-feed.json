@@ -25,7 +25,7 @@
     {
       "id": 2,
       "type": "timeseries",
-      "title": "Consumers по очередям (воркеры / WS-подписки)",
+      "title": "Consumers по очередям ленты (feed.*)",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [

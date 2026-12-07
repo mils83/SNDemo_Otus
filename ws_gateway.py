@@ -36,6 +36,23 @@ WS_EVENTS = Counter("ws_events_sent_total", "WS-событий отправле�
 WS_AUTH_FAILURES = Counter("ws_auth_failures_total", "Handshake с битым токеном", ["instance"])
 
 CLOSE_UNAUTHORIZED = 4401
+WS_PREFETCH = int(os.getenv("WS_PREFETCH", "100"))
+
+_shared_connection: aio_pika.abc.AbstractRobustConnection | None = None
+_shared_conn_lock = asyncio.Lock()
+
+
+async def get_shared_connection() -> aio_pika.abc.AbstractRobustConnection:
+    """Один robust-коннект на процесс: handshake не создаёт AMQP-соединения
+    (cold-start сотен сокетов — одно подключение к брокеру). Канал у каждого
+    соединения свой: exclusive-очередь живёт с каналом, cancel/close соседей
+    не затрагивает; при обрыве aio-pika сам переобъявляет очереди канала."""
+    global _shared_connection
+    if _shared_connection is None or _shared_connection.is_closed:
+        async with _shared_conn_lock:
+            if _shared_connection is None or _shared_connection.is_closed:
+                _shared_connection = await aio_pika.connect_robust(RABBITMQ_URL)
+    return _shared_connection
 
 
 def instance_name() -> str:
@@ -85,8 +102,9 @@ class _Relay:
         self.consumer_tag = None
 
     async def connect_broker(self) -> None:
-        self.connection = await aio_pika.connect_robust(RABBITMQ_URL)
+        self.connection = await get_shared_connection()
         self.channel = await self.connection.channel()
+        await self.channel.set_qos(prefetch_count=WS_PREFETCH)
         exchange = await self.channel.declare_exchange(
             WS_EXCHANGE, aio_pika.ExchangeType.TOPIC, durable=True)
         # Очередь на соединение: exclusive (не durable — RabbitMQ запрещает
@@ -101,10 +119,12 @@ class _Relay:
         свои (каждое соединение получает своё сообщение)."""
         try:
             await self.websocket.send_text(message.body.decode("utf-8"))
-            message.ack()
+            # ack/nack в aio-pika — корутины: без await подтверждение не
+            # уходит в брокер, unacked копятся на канале.
+            await message.ack()
             WS_EVENTS.labels(instance=self.instance).inc()
         except Exception:
-            message.nack(requeue=False)
+            await message.nack(requeue=False)
             logger.info("сокет %s закрыт, событие не доставлено", self.uid)
 
     async def run(self) -> None:
@@ -126,8 +146,9 @@ class _Relay:
                     await self.queue.cancel(self.consumer_tag)
                 except aio_pika.exceptions.AMQPError:
                     pass
-            if self.connection and not self.connection.is_closed:
-                await self.connection.close()
+            if self.channel and not self.channel.is_closed:
+                # Закрываем только СВОЙ канал: коннект общий на процесс.
+                await self.channel.close()
 
 
 CLOSE_BROKER_UNAVAILABLE = 1013  # Try Again Later
@@ -146,7 +167,7 @@ async def post_feed_posted(websocket: WebSocket):
         # подписанным" и биндингом нет окна, в которое событие ушло бы
         # в exchange без очереди.
         await relay.connect_broker()
-    except aio_pika.exceptions.AMQPConnectionError:
+    except aio_pika.exceptions.AMQPException:
         logger.warning("брокер недоступен, handshake отклонён (uid=%s)", uid)
         await websocket.close(code=CLOSE_BROKER_UNAVAILABLE)
         return

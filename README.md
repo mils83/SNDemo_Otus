@@ -259,6 +259,12 @@ WebSocket-подключение (заголовок handshake):
 Authorization: Bearer <access_token>
 ```
 
+Служебные скрипты выполняются внутри контейнера приложения (их дефолты
+рассчитаны на имена сервисов compose: `API_URL=http://localhost:8000`,
+`WS_URL=ws://ws:8000/post/feed/posted`). При запуске скриптов вне Docker
+задайте их явно: `API_URL=http://localhost:8000` и
+`WS_URL=ws://localhost:8001/post/feed/posted`.
+
 Служебные скрипты выполняются внутри контейнера приложения:
 
 ```bash

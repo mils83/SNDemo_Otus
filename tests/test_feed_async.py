@@ -131,7 +131,101 @@ def test_publish_or_fanout_fallback(monkeypatch):
     assert cur.executed, "fallback должен прочитать друзей из БД"
 
 
+def test_publish_or_fanout_fallback_caches_string_author(monkeypatch):
+    """Fallback-ветка (брокер недоступен) обязана кэшировать тело в API-формате:
+    author_user_id строкой, иначе GET /post/get отдаёт 500 (pydantic не приводит
+    int -> str). Зеркало test_materialize_post_caches_string_author."""
+    import json
+
+    import main
+
+    captured = {}
+    monkeypatch.setattr(main.mq, "publish_post_created", lambda *args: False)
+    monkeypatch.setattr(main.feed_cache, "cache_post", lambda p: captured.update(p))
+    monkeypatch.setattr(main.feed_cache, "fanout_post", lambda *args: None)
+    main.publish_or_fanout(_FakeCursor(), {"id": "p", "text": "t", "author_user_id": 129}, 10)
+    assert captured == {"id": "p", "text": "t", "author_user_id": "129"}, captured
+
+
 def test_chunking_needed():
     from feed_worker import chunking_needed
     assert chunking_needed(500, 500) is False
     assert chunking_needed(501, 500) is True
+
+
+def test_retry_or_dead_retries_with_counter(monkeypatch):
+    import feed_worker
+
+    published, acked = [], []
+
+    class FakeProps:
+        def __init__(self, headers=None, **kwargs):
+            self.headers = headers or {}
+
+    class FakeChannel:
+        def basic_publish(self, exchange, routing_key, body, properties):
+            published.append((exchange, routing_key, body, properties.headers))
+
+        def basic_ack(self, delivery_tag):
+            acked.append(delivery_tag)
+
+        def basic_nack(self, *args, **kwargs):
+            raise AssertionError("не должен nack при повторе")
+
+    monkeypatch.setattr(feed_worker.pika, "BasicProperties", FakeProps)
+    props = type("P", (), {"headers": {"x-retry": 0}})()
+    method = type("M", (), {"delivery_tag": 1, "routing_key": "feed.fanout"})()
+    feed_worker._retry_or_dead(FakeChannel(), method, props, b'{"x":1}', "feed.fanout", Exception("boom"))
+    assert published == [("", "feed.fanout", b'{"x":1}', {"x-retry": 1})], published
+    assert acked == [1]
+
+
+def test_retry_or_dead_sends_to_dlq_after_limit(monkeypatch):
+    import feed_worker
+
+    published, acked = [], []
+
+    class FakeProps:
+        def __init__(self, headers=None, **kwargs):
+            self.headers = headers or {}
+
+    class FakeChannel:
+        def basic_publish(self, exchange, routing_key, body, properties):
+            published.append((exchange, routing_key, body, properties.headers))
+
+        def basic_ack(self, delivery_tag):
+            acked.append(delivery_tag)
+
+    monkeypatch.setattr(feed_worker.pika, "BasicProperties", FakeProps)
+    props = type("P", (), {"headers": {"x-retry": 5}})()
+    method = type("M", (), {"delivery_tag": 2, "routing_key": "feed.fanout"})()
+    feed_worker._retry_or_dead(FakeChannel(), method, props, b'{"x":1}', "feed.fanout", Exception("boom"))
+    assert published == [("", feed_worker.mq.DEAD_QUEUE, b'{"x":1}', {"x-retry": 6})], published
+    assert acked == [2]
+
+
+def test_handle_fanout_non_json_body_goes_to_retry(monkeypatch):
+    """Не-JSON poison-сообщение не должно ронять start_consuming (crash-loop
+    с вечной redelivery): оно обязано пройти через retry/DLQ как любое другое,
+    причём тело пересылается байтами без перекодировки."""
+    import feed_worker
+
+    published, acked = [], []
+
+    class FakeProps:
+        def __init__(self, headers=None, **kwargs):
+            self.headers = headers or {}
+
+    class FakeChannel:
+        def basic_publish(self, exchange, routing_key, body, properties):
+            published.append((exchange, routing_key, body, properties.headers))
+
+        def basic_ack(self, delivery_tag):
+            acked.append(delivery_tag)
+
+    monkeypatch.setattr(feed_worker.pika, "BasicProperties", FakeProps)
+    props = type("P", (), {"headers": None})()
+    method = type("M", (), {"delivery_tag": 3, "routing_key": "feed.fanout"})()
+    feed_worker.handle_fanout(FakeChannel(), method, props, b"not-json", "feed.fanout")
+    assert published == [("", "feed.fanout", b"not-json", {"x-retry": 1})], published
+    assert acked == [3]

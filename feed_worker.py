@@ -80,9 +80,9 @@ def _materialize_and_notify(channel, post: dict, friend_ids: list) -> None:
 
 def handle_materialize(channel, method, properties, body, queue_name: str) -> None:
     """Новое событие поста: fan-out самому или нарезка на чанки."""
-    event = json.loads(body)
     conn = None
     try:
+        event = json.loads(body)  # в try: не-JSON poison не должен рушить цикл
         conn, cursor = _db()
         post = _load_post(cursor, event["postId"])
         if post is None:
@@ -106,7 +106,8 @@ def handle_materialize(channel, method, properties, body, queue_name: str) -> No
             _materialize_and_notify(channel, post, friend_ids)
             logger.info("пост %s: fan-out в %d лент", event["postId"], len(friend_ids))
         channel.basic_ack(delivery_tag=method.delivery_tag)
-    except (redis.RedisError, pika.exceptions.AMQPError) as exc:
+    except Exception as exc:  # включая неожиданные ошибки: poison message
+        # не должен крутиться crash-loop'ом — повтор/лимит/DLQ решают.
         _retry_or_dead(channel, method, properties, body, queue_name, exc)
     finally:
         if conn is not None:
@@ -115,9 +116,9 @@ def handle_materialize(channel, method, properties, body, queue_name: str) -> No
 
 def handle_fanout(channel, method, properties, body, queue_name: str) -> None:
     """Чанк fan-out: перепроверка дружбы, материализация, WS-события."""
-    event = json.loads(body)
     conn = None
     try:
+        event = json.loads(body)  # в try: не-JSON poison не должен рушить цикл
         conn, cursor = _db()
         post = _load_post(cursor, event["postId"])
         if post is None:
@@ -132,7 +133,7 @@ def handle_fanout(channel, method, properties, body, queue_name: str) -> None:
         if friend_ids:
             _materialize_and_notify(channel, post, friend_ids)
         channel.basic_ack(delivery_tag=method.delivery_tag)
-    except (redis.RedisError, pika.exceptions.AMQPError) as exc:
+    except Exception as exc:
         _retry_or_dead(channel, method, properties, body, queue_name, exc)
     finally:
         if conn is not None:
@@ -140,26 +141,34 @@ def handle_fanout(channel, method, properties, body, queue_name: str) -> None:
 
 
 def _retry_or_dead(channel, method, properties, body, queue: str, error: Exception) -> None:
-    """Повтор через default exchange со счётчиком; после лимита — в DLQ."""
+    """Повтор через default exchange со счётчиком; после лимита — в DLQ.
+
+    Тело пересылается КАК ЕСТЬ (байтами): оно может быть не-JSON, повторная
+    перекодировка не нужна и может сама упасть."""
     headers = dict(properties.headers or {})
     retry = int(headers.get("x-retry", 0))
+    headers["x-retry"] = retry + 1
+    if retry >= MQ_MAX_RETRIES:
+        target, counter = mq.DEAD_QUEUE, DEAD
+        log = logger.error
+    else:
+        target, counter = queue, RETRIES
+        log = logger.warning
     try:
-        headers["x-retry"] = retry + 1
-        if retry >= MQ_MAX_RETRIES:
-            # В DLQ — исходное сообщение (чтобы разбирать без пересборки).
-            mq.publish_json(channel, "", mq.DEAD_QUEUE, json.loads(body), headers=headers)
-            channel.basic_ack(delivery_tag=method.delivery_tag)
-            DEAD.inc()
-            logger.error("сообщение из %s исчерпало %d повторов (%s) — в %s",
-                         queue, retry, error, mq.DEAD_QUEUE)
-            return
-        mq.publish_json(channel, "", queue, json.loads(body), headers=headers)
+        channel.basic_publish(
+            exchange="",
+            routing_key=target,
+            body=body,
+            properties=pika.BasicProperties(delivery_mode=2, headers=headers),
+        )
         channel.basic_ack(delivery_tag=method.delivery_tag)
-        RETRIES.inc()
-        logger.warning("обработка из %s упала (%s) — повтор %d/%d",
-                       queue, error, retry + 1, MQ_MAX_RETRIES)
+        counter.inc()
+        log("%s из %s (повтор %d/%d): %s",
+            "в DLQ" if retry >= MQ_MAX_RETRIES else "повтор", queue,
+            retry + 1, MQ_MAX_RETRIES, error)
     except pika.exceptions.AMQPError:
-        # Брокер недоступен: не ack, сообщение вернётся при переподключении.
+        # Брокер недоступен: не ack, сообщение вернётся при переподключении,
+        # retry-бюджет не тратится.
         channel.basic_nack(delivery_tag=method.delivery_tag, requeue=True)
 
 
@@ -190,6 +199,8 @@ def main() -> None:
             logger.info("воркер запущен: порог=%d, чанк=%d, prefetch=%d",
                         FEED_CELEBRITY_THRESHOLD, FEED_CHUNK_SIZE, FEED_WORKER_PREFETCH)
             channel.start_consuming()
+            # Дожили до завершения цикла потребления — сбрасываем backoff.
+            backoff = 1
         except pika.exceptions.AMQPError as exc:
             logger.warning("брокер недоступен (%s), переподключение через %d c", exc, backoff)
             time.sleep(backoff)

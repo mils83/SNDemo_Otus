@@ -328,7 +328,10 @@ def publish_or_fanout(cursor, post: dict, seq: int) -> None:
     if ok:
         return
     FEED_PUBLISH_FALLBACK.inc()
-    feed_cache.cache_post(post)
+    # Тело в кэше — в API-формате (author_user_id строкой), как его пишет
+    # и воркер: pydantic не приводит int -> str, иначе GET /post/get отдаёт 500.
+    feed_cache.cache_post({"id": post["id"], "text": post["text"],
+                           "author_user_id": str(post["author_user_id"])})
     cursor.execute("SELECT friend_id FROM friends WHERE user_id = %s", (post["author_user_id"],))
     friend_ids = [r['friend_id'] for r in cursor.fetchall()]
     feed_cache.fanout_post(post["id"], seq, friend_ids)
