@@ -51,3 +51,36 @@ def test_materialize_post_raises_redis_error(monkeypatch):
         pass
     else:
         raise AssertionError("RedisError должен пробрасываться, а не подавляться")
+
+
+class _FakeCursor:
+    def __init__(self):
+        self.executed = []
+
+    def execute(self, sql, params=()):
+        self.executed.append((sql, params))
+
+    def fetchall(self):
+        return [{"friend_id": 2}, {"friend_id": 3}]
+
+
+def test_publish_or_fanout_queued(monkeypatch):
+    import main
+    calls = []
+    monkeypatch.setattr(main.mq, "publish_post_created", lambda *args: True)
+    monkeypatch.setattr(main.feed_cache, "cache_post", lambda p: calls.append("cache"))
+    main.publish_or_fanout(_FakeCursor(), {"id": "p", "text": "t", "author_user_id": 1}, 10)
+    assert calls == []
+
+
+def test_publish_or_fanout_fallback(monkeypatch):
+    import main
+    calls = []
+    monkeypatch.setattr(main.mq, "publish_post_created", lambda *args: False)
+    monkeypatch.setattr(main.feed_cache, "cache_post", lambda p: calls.append(("cache", p["id"])))
+    monkeypatch.setattr(main.feed_cache, "fanout_post",
+                        lambda pid, seq, ids: calls.append(("fanout", pid, ids)))
+    cur = _FakeCursor()
+    main.publish_or_fanout(cur, {"id": "p", "text": "t", "author_user_id": 1}, 10)
+    assert ("cache", "p") in calls and ("fanout", "p", [2, 3]) in calls
+    assert cur.executed, "fallback должен прочитать друзей из БД"

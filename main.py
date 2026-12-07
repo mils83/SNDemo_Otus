@@ -1,19 +1,28 @@
-from fastapi import FastAPI, HTTPException, Depends, Query, status
+from fastapi import FastAPI, HTTPException, Depends, Query, Response, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel
 from datetime import date
 from typing import Optional, Union
 from uuid import uuid4, UUID
 from jose import jwt, JWTError
+from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_LATEST
 import psycopg2.errors
 from database import get_db_connection, put_db_connection, _POOL_STATS
 from auth import get_password_hash, verify_password, create_access_token, SECRET_KEY, ALGORITHM
 import feed_cache
+import mq
 import dialogs
 
 
 app = FastAPI(title="Social Network Skeleton")
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
+
+# Метрики ДЗ «Онлайн-обновление ленты»: очередь и fallback публикаций.
+FEED_POSTS_CREATED = Counter("feed_posts_created_total", "Создано постов (API)")
+FEED_PUBLISH_FALLBACK = Counter(
+    "feed_publish_fallback_total", "Публикаций в RabbitMQ с fallback на sync fan-out")
+FEED_PUBLISH_SECONDS = Histogram(
+    "feed_publish_seconds", "Время публикации события поста в RabbitMQ")
 
 # Pydantic модели для валидации
 class UserCreate(BaseModel):
@@ -114,6 +123,12 @@ def db_pool_stats():
     """Счётчики выданных соединений по пулам (master/replicas), без auth."""
     # Копия, чтобы наружу не уходила ссылка на живой счётчик.
     return dict(_POOL_STATS)
+
+
+@app.get("/metrics")
+def prometheus_metrics():
+    """Метрики Prometheus (feed_posts_created_total и пр.), без auth."""
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.post("/login")
@@ -301,6 +316,24 @@ class Post(BaseModel):
     author_user_id: str
 
 
+def publish_or_fanout(cursor, post: dict, seq: int) -> None:
+    """Публикация события поста в очередь материализации.
+
+    При недоступном брокере (или unroutable) — прежний синхронный fan-out:
+    тело в кэш и ZADD в тёплые ленты друзей, чтобы пост не «застрял» только
+    в БД. WS-событий в этом случае не будет, лента обновится при чтении.
+    """
+    with FEED_PUBLISH_SECONDS.time():
+        ok = mq.publish_post_created(post["id"], post["text"], post["author_user_id"])
+    if ok:
+        return
+    FEED_PUBLISH_FALLBACK.inc()
+    feed_cache.cache_post(post)
+    cursor.execute("SELECT friend_id FROM friends WHERE user_id = %s", (post["author_user_id"],))
+    friend_ids = [r['friend_id'] for r in cursor.fetchall()]
+    feed_cache.fanout_post(post["id"], seq, friend_ids)
+
+
 @app.post("/post/create")
 def create_post(body: PostCreate, current_user_id: int = Depends(get_current_user_id)):
     post_id = str(uuid4())
@@ -313,12 +346,12 @@ def create_post(body: PostCreate, current_user_id: int = Depends(get_current_use
         )
         seq = cursor.fetchone()['seq']
         conn.commit()
-        # Сначала коммит в БД, затем кэш: тело + fan-out в ленты друзей.
-        post = {"id": post_id, "text": body.text, "author_user_id": str(current_user_id)}
-        feed_cache.cache_post(post)
-        cursor.execute("SELECT friend_id FROM friends WHERE user_id = %s", (current_user_id,))
-        friend_ids = [r['friend_id'] for r in cursor.fetchall()]
-        feed_cache.fanout_post(post_id, seq, friend_ids)
+        # Сначала коммит в БД, затем очередь: fan-out отложенный (воркер
+        # перечитает пост из БД и сам разошлёт ленты и WS-события).
+        FEED_POSTS_CREATED.inc()
+        publish_or_fanout(
+            cursor, {"id": post_id, "text": body.text, "author_user_id": current_user_id}, seq
+        )
     finally:
         cursor.close()
         put_db_connection(conn)
