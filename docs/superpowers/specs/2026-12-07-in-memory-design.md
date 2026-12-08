@@ -60,8 +60,9 @@ application server и перенести логику в UDF, затем сра�
 - Существующие контракты `/dialog/*` не меняются: `send` → `{"message": "..."}` (200),
   400 — самому себе, 404 — получатель не найден; `list` → массив
   `{"from": str, "to": str, "text": str}` хронологически.
-- Остальные стеки не ломаются: в citus- и replication-compose у `app` явно
-  `DIALOGS_BACKEND=postgres`, основной compose — `tarantool`.
+- Стек единый и уже на Citus; переключение бэкенда диалогов — переменная окружения
+  `DIALOGS_BACKEND` при перезапуске `app`. Replication-стек запускается без `app` и
+  не затрагивается.
 - Стиль проекта: синхронный код, русские комментарии, параметризованные SQL-запросы.
 - Лабораторные креды Tarantool (`dialog/dialog`) и Postgres (`postgres/postgres`) —
   осознанное упрощение стенда.
@@ -100,8 +101,7 @@ application server и перенести логику в UDF, затем сра�
 | `tarantool/init.lua` | `box.cfg`, space/index/sequence, функции, права |
 | `dialog_store.py` (новый модуль) | выбор backend, вызов UDF или SQL, маппинг ошибок |
 | `main.py` | эндпоинты диалогов делегируют в `dialog_store`, метрики |
-| `scripts/dialog_plain_schema.sql` | таблица `messages` для PG-бэкенда (baseline) |
-| `scripts/migrate_dialogs.py` | перенос истории PG → Tarantool батчами |
+| `scripts/migrate_dialogs.py` | перенос истории из Citus в Tarantool батчами |
 | `scripts/dialog_read_bench.py` | read-замер на фиксированном диалоге |
 | `scripts/plot_in_memory.py` | графики «до/после» из CSV/JSON |
 
@@ -170,19 +170,23 @@ recipient` — ошибка `self`; пустой текст разрешён (т
 
 ### 4. Docker Compose и baseline
 
-- Основной `docker-compose.yml`: сервис `tarantool` (образ Tarantool 3.x, порт 3301,
-  монтирование `tarantool/init.lua`, volume `tarantool_data`, healthcheck через
-  `socket.tcp_connect`), `app` получает `DIALOGS_BACKEND=tarantool`,
-  `TARANTOOL_HOST=tarantool`, `TARANTOOL_PORT=3301`, креды.
-- PG-бэкенд для baseline: `scripts/dialog_plain_schema.sql` монтируется в основной
-  compose вторым init-скриптом Postgres (как отдельный файл, а не правка общего
-  `init.sql`): схема `messages` идентична Citus-варианту (`PRIMARY KEY (dialog_id, id)`),
-  чтобы случайное переиспользование в Citus не ломало `create_distributed_table`.
-  Для существующих volume применяется вручную.
-- В Citus-compose у `app` явно `DIALOGS_BACKEND=postgres`, чтобы прошлое ДЗ
-  воспроизводилось без Tarantool. В replication-стеке `app` нет (приложение
-  запускается локально); для таких запусков README указывает
-  `DIALOGS_BACKEND=postgres`.
+Стек уже единый и работает на Citus (см.
+`docs/superpowers/specs/2026-12-07-citus-single-stack-design.md`): координатор,
+воркеры, Redis, RabbitMQ, API, воркер ленты, WebSocket и мониторинг. Диалоги и раньше
+жили на координаторе в распределённой `messages`, поэтому SQL-бэкенд baseline — это
+существующая Citus-реализация; отдельная таблица и схема для неё не нужны.
+
+- В канонический `docker-compose.yml` добавляется сервис `tarantool` (образ Tarantool
+  3.x, порт 3301, монтирование `tarantool/init.lua`, volume `tarantool_data`,
+  healthcheck через `socket.tcp_connect`).
+- `app` получает `TARANTOOL_HOST=tarantool`, `TARANTOOL_PORT=3301`, креды и
+  `DIALOGS_BACKEND: ${DIALOGS_BACKEND:-tarantool}`. Подстановка из окружения
+  позволяет переключить бэкенд без правки файла:
+  `DIALOGS_BACKEND=postgres docker compose up -d app`.
+- `postgres` — прежний SQL-путь к распределённой `messages` (single-shard запросы);
+  `tarantool` — новый. Оба работают на одном стенде, с одними пользователями и API.
+- `docker-compose.citus.yml` — совместимая заглушка (`include`); отдельных
+  citus/replication compose с `app` нет, поэтому дополнительных env там не требуется.
 - `requirements.txt`: + `tarantool` (Python-коннектор, точная версия фиксируется при
   реализации).
 
@@ -192,9 +196,11 @@ recipient` — ошибка `self`; пустой текст разрешён (т
 прогонами стек перезапускается, чтобы исключить влияние предыдущего.
 
 1. **Основной сценарий** — `scripts/dialog_load.py --seconds 120 --pairs 4` без
-   изменений:
-   - `DIALOGS_BACKEND=postgres` → `scripts/data/load_pg.csv`;
-   - `DIALOGS_BACKEND=tarantool` → `scripts/data/load_tt.csv`.
+   изменений. Бэкенд переключается переменной окружения и перезапуском только `app`:
+   - baseline: `DIALOGS_BACKEND=postgres docker compose up -d app`, затем
+     `docker compose exec app python scripts/dialog_load.py ... --out scripts/data/load_pg.csv`;
+   - новый: `docker compose up -d app` (по умолчанию `tarantool`), затем тот же скрипт
+     с `--out scripts/data/load_tt.csv`.
    Сравниваем средний/пиковый RPS, p50/p95, ошибки. Ограничение методики фиксируем:
    `list` возвращает весь диалог, объём растёт, поэтому RPS со временем падает у обоих.
 2. **Read-замер** — `scripts/dialog_read_bench.py --messages 1000 --seconds 30
@@ -218,15 +224,18 @@ recipient` — ошибка `self`; пустой текст разрешён (т
   поэтому перезапуск — шаг оператора, а не скрипта.
 - Юнит-тесты Python: выбор backend, маппинг результата UDF/ошибок в API-ответы.
 - Существующие тесты (`tests/test_dialog_id.py`, `test_dialog_api.py`, `test_sharding.py`)
-  остаются зелёными на Citus-стенде с `DIALOGS_BACKEND=postgres`.
+  проверяют SQL-путь, поэтому запускаются при `DIALOGS_BACKEND=postgres`:
+  `DIALOGS_BACKEND=postgres docker compose up -d app && docker compose exec app
+  python -m pytest tests/ -v`. Для Tarantool-бэкенда основной интеграционный тест —
+  `verify_dialogs.py`.
 
 ### 7. Перенос данных
 
-`scripts/migrate_dialogs.py`: читает `messages` из PostgreSQL батчами (например, по
-1000), вызывает `dialog_import`, после каждого батча сверяет накопленное число с
-`dialog_count` (read-only UDF), в конце выборочно проверяет содержимое через
-`dialog_list`. Источник — обычная таблица `messages` основного compose (PG-baseline);
-Citus-источник не обязателен и в стенд не входит. `dialog_import` идемпотентен
+`scripts/migrate_dialogs.py`: читает распределённую `messages` с координатора Citus
+батчами (например, по 1000 по возрастанию `id`), вызывает `dialog_import`, после
+каждого батча сверяет накопленное число с `dialog_count` (read-only UDF), в конце
+выборочно проверяет содержимое через `dialog_list`. Источник — та же история, которую
+видел SQL-бэкенд; отдельной «plain» таблицы нет. `dialog_import` идемпотентен
 (upsert по id), поэтому повторный запуск безопасен. На пустой базе скрипт пишет
 «нечего переносить» и завершается с кодом 0. Миграция — отдельная демонстрация, а не
 часть замера: оба бэкенда в бенчмарке создают данные одним и тем же API-сценарием.
@@ -244,9 +253,10 @@ Citus-источник не обязателен и в стенд не вход�
 
 ### 9. Порядок реализации
 
-1. Tarantool: `init.lua`, TAP-тесты, сервис в compose, healthcheck.
+1. Tarantool: `init.lua`, TAP-тесты, сервис в единый compose, healthcheck.
 2. `dialog_store.py`, перевод эндпоинтов, флаг backend, метрики.
-3. PG-baseline: таблица `messages` в `init.sql` + `dialog_plain_schema.sql`.
+3. Переключатель `DIALOGS_BACKEND` через env compose; baseline — существующая
+   Citus-реализация, отдельных схем не добавляем.
 4. `verify_dialogs.py`, юнит-тесты Python.
 5. `migrate_dialogs.py`.
 6. `dialog_read_bench.py`, `plot_in_memory.py`, графики.
@@ -261,15 +271,15 @@ Citus-источник не обязателен и в стенд не вход�
    запрос диалога — `503` (подсистема недоступна целиком).
 2. Соединение с Tarantool — на поток (`threading.local`), иначе threadpool FastAPI
    сериализует запросы и замер меряет мьютекс клиента, а не СУБД.
-3. Миграция — только из обычной таблицы `messages` основного compose; Citus-источник
-   вне стенда. Миграция не участвует в замере.
+3. Миграция — из распределённой `messages` координатора Citus (та же история, что у
+   SQL-бэкенда). Миграция не участвует в замере.
 4. Проверка WAL — двухфазный скрипт (`seed` / `check`) с перезапуском контейнера
    оператором.
-5. Таблица baseline не добавляется в общий `init.sql`: отдельный init-скрипт в основном
-   compose, схема совместима с Citus.
+5. Отдельной «plain» таблицы нет: baseline — существующая Citus-реализация, поэтому
+   `init.sql` и Citus-схема не меняются.
 6. Для проверки переноса добавлен read-only UDF `dialog_count`; импорт идемпотентен.
-7. `DIALOGS_BACKEND=postgres` явно задаётся только в Citus-compose; для локальных
-   запусков из README — переменной окружения (в replication-compose сервиса `app` нет).
+7. `DIALOGS_BACKEND` — переменная окружения compose (`${DIALOGS_BACKEND:-tarantool}`);
+   переключение на baseline — `DIALOGS_BACKEND=postgres docker compose up -d app`.
 
 ## Что отдано строителю
 
