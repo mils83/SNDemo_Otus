@@ -116,7 +116,7 @@ Redis работает без persistence: после рестарта конт�
 `localhost:5432` и `redis://localhost:6379/0`; адреса переопределяются переменными
 окружения `DB_HOST` и `REDIS_URL`.
 
-## ДЗ «Масштабируемая подсистема диалогов» (Citus)
+## ДЗ «Масштабируемая подсистема диалогов» (Шардирование)
 
 Личные сообщения хранятся в распределённой таблице `messages` на кластере Citus
 (координатор + 2 воркера, 8 шардов по ключу `dialog_id` — отсортированной паре
@@ -181,49 +181,6 @@ docker compose exec app \
 осознанные лабораторные упрощения, как и в replication-стеке; в реальном окружении нужны
 SCRAM и секреты. У всех узлов включён `wal_level=logical` — обязательное условие
 онлайн-переноса шардов rebalancer'ом.
-
-## Совместимость со старыми инструкциями
-
-- `docker-compose.citus.yml` — заглушка с `include: docker-compose.yml`. Команды
-  `docker compose -f docker-compose.citus.yml ...` из отчётов прошлых ДЗ работают и
-  поднимают тот же проект `social`; отдельного стека больше нет.
-- Сервис `db` (контейнер `social_db`) — не база, а psql-клиент к `coordinator`. Он нужен,
-  чтобы работали старые команды вида `docker compose exec db psql ...` и
-  `docker exec social_db psql ...`. Реальная база данных — `coordinator`.
-- Отчёты прошлых ДЗ не переписаны: они описывают стенд на момент выполнения, а команды
-  остаются валидными через заглушку.
-
-## Обновление с прошлых стендов
-
-Старый Citus-стенд запускался отдельным проектом (имя проекта = имя каталога) с
-контейнерами `social_citus_*`. После перехода такие контейнеры могут держать порты
-5432/6379/8000/9090/3000, а команда `docker compose -f docker-compose.citus.yml down`
-теперь относится к проекту `social` и их не удалит. Перед первым запуском проверьте:
-
-```bash
-docker compose ls -a
-docker volume ls
-```
-
-Остановите и удалите найденные старые проекты по их фактическим именам, например:
-
-```bash
-docker compose -p <старое-имя> down -v
-# или, если проект уже не описан конфигом:
-docker rm -f social_citus_coordinator social_citus_worker1 social_citus_worker2 \
-  social_citus_redis social_citus_app
-```
-
-`docker compose down -v` для текущего проекта удаляет **все** его volume, включая
-`social_prometheus_data` и `social_grafana_data`. Если нужно
-сбросить только Citus:
-
-```bash
-docker compose down
-docker volume rm social_citus_coordinator_data social_citus_worker1_data \
-  social_citus_worker2_data social_citus_worker3_data
-docker compose up -d --build
-```
 
 ## Тестирование через Postman
 
