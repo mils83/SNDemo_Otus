@@ -4,6 +4,8 @@
 Токен подменяется dependency_overrides, чат-клиент — фейком, проверка
 получателя в users — фейковым соединением с курсором.
 """
+import logging
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -114,6 +116,26 @@ def test_request_id_reaches_chat_client_and_response(client, fake_chat, fake_db)
     assert r.status_code == 200
     assert r.headers["x-request-id"] == "trace-42"
     assert fake_chat.request_ids == ["trace-42"]
+
+
+def test_request_id_logged(client, fake_chat, fake_db, caplog):
+    """Middleware пишет INFO-строку с request_id/method/path/status."""
+    with caplog.at_level(logging.INFO, logger="request_id"):
+        r = client.post(
+            "/dialog/2/send", json={"text": "привет"},
+            headers={**AUTH, "X-Request-Id": "trace-log"},
+        )
+
+    assert r.status_code == 200
+    messages = [record.getMessage() for record in caplog.records
+                if record.name == "request_id"]
+    assert any(
+        "request_id=trace-log" in message
+        and "method=POST" in message
+        and "path=/dialog/2/send" in message
+        and "status=200" in message
+        for message in messages
+    )
 
 
 def test_send_self_400(client, fake_chat, fake_db):

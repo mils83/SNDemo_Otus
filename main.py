@@ -2,6 +2,7 @@ from fastapi import FastAPI, HTTPException, Depends, Query, Request, Response, s
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel
 from datetime import date
+import logging
 import time
 from typing import Optional, Union
 from uuid import uuid4, UUID
@@ -15,6 +16,9 @@ import feed_cache
 import mq
 import chat_client
 
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 app = FastAPI(title="Social Network Skeleton")
 app.add_middleware(RequestIdMiddleware)
