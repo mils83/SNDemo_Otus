@@ -13,7 +13,8 @@
 ### Стек в Docker
 
 Команды выполняются из корня проекта. Основной стек — Citus (координатор и два
-воркера), Redis и API. Prometheus и Grafana подключаются профилем `monitoring`:
+воркера), Redis, RabbitMQ, API, воркер ленты и WebSocket-сервис. Prometheus и Grafana
+подключаются профилем `monitoring`:
 
 ```bash
 # без мониторинга
@@ -28,8 +29,10 @@ docker compose --profile monitoring up -d --build
 | app (REST API) | http://localhost:8000 | FastAPI, Swagger UI `/docs` |
 | coordinator | localhost:5432 | координатор Citus; здесь `users/friends/posts`, `messages` распределена |
 | redis | localhost:6379 | кэш ленты |
-| prometheus | http://localhost:9090 | метрики Citus и API |
-| grafana | http://localhost:3000 (admin/admin) | дашборд «Citus cluster» |
+| rabbitmq | localhost:5672, UI http://localhost:15672 | брокер (social/social) |
+| ws (WebSocket) | ws://localhost:8001-8003/post/feed/posted | канал обновления ленты |
+| prometheus | http://localhost:9090 | метрики Citus, RabbitMQ, API, воркера и WS |
+| grafana | http://localhost:3000 (admin/admin) | дашборды «Citus cluster» и «Online feed» |
 
 Третий воркер для демонстрации решардинга поднимается профилем `scale`:
 
@@ -116,7 +119,7 @@ Redis работает без persistence: после рестарта конт�
 `localhost:5432` и `redis://localhost:6379/0`; адреса переопределяются переменными
 окружения `DB_HOST` и `REDIS_URL`.
 
-## ДЗ «Масштабируемая подсистема диалогов» (Шардирование)
+## ДЗ «Масштабируемая подсистема диалогов» (Citus)
 
 Личные сообщения хранятся в распределённой таблице `messages` на кластере Citus
 (координатор + 2 воркера, 8 шардов по ключу `dialog_id` — отсортированной паре
@@ -181,6 +184,196 @@ docker compose exec app \
 осознанные лабораторные упрощения, как и в replication-стеке; в реальном окружении нужны
 SCRAM и секреты. У всех узлов включён `wal_level=logical` — обязательное условие
 онлайн-переноса шардов rebalancer'ом.
+
+## ДЗ «Онлайн-обновление ленты» (WebSocket + RabbitMQ)
+
+Пост больше не рассылается по лентам в обработчике запроса. `POST /post/create` сохраняет
+его в PostgreSQL и публикует событие в RabbitMQ; отдельный воркер материализует ленты
+друзей, а отдельный WebSocket-сервис доставляет уведомления подписчикам канала
+`/post/feed/posted`. Формат сообщения — по `asyncapi.json` Otus:
+`{postId, postText, author_user_id}`, авторизация — Bearer JWT от `/login`.
+
+Событие получают только друзья автора: topic-обменник `ws.events`, routing key
+`post.<user_id>`, отдельная очередь на каждое соединение. Если у автора больше 500 друзей,
+fan-out режется на чанки по 100 и разбирается несколькими воркерами параллельно. Когда
+RabbitMQ недоступен, API переходит на прежний синхронный fan-out, а не отвечает ошибкой.
+
+```bash
+# масштабирование WS-сервиса и воркеров
+docker compose up -d --scale ws=3 --scale worker=4
+```
+
+При подключении к WebSocket передайте токен в заголовке handshake:
+
+```
+Authorization: Bearer <access_token>
+```
+
+Скрипты запускаются внутри контейнера `app`; их дефолты рассчитаны на имена сервисов
+compose (`API_URL=http://localhost:8000`, `WS_URL=ws://ws:8000/post/feed/posted`). Вне
+Docker задайте их явно: `API_URL=http://localhost:8000` и
+`WS_URL=ws://localhost:8001/post/feed/posted`.
+
+```bash
+# сквозная проверка доставки: B/C получают событие, D — нет; две вкладки;
+# offline-клиент; невалидный токен
+docker compose exec app python scripts/verify_ws.py
+
+# проверка ленты с учётом отложенного fan-out и «поздних» событий (15 сценариев)
+docker compose exec app python scripts/verify_feed.py
+
+# замер chunked fan-out селебрити: прогон на 1 и на 4 воркерах
+docker compose up -d --scale worker=1 worker
+docker compose exec app python scripts/lady_gaga_fanout.py --friends 30000 --worker-replicas 1 --out scripts/data/lady_gaga_1.json
+docker compose up -d --scale worker=4 worker
+docker compose exec app python scripts/lady_gaga_fanout.py --friends 30000 --worker-replicas 4 --out scripts/data/lady_gaga_4.json
+
+# замер масштабируемости WS (внутри compose-сети имена реплик social-ws-1..N)
+docker compose up -d --scale ws=1 ws
+docker compose exec app python scripts/ws_load.py --targets social-ws-1:8000 --clients 300 --posts 3 --out scripts/data/ws_1.json
+docker compose up -d --scale ws=3 ws
+docker compose exec app python scripts/ws_load.py --targets social-ws-1:8000,social-ws-2:8000,social-ws-3:8000 --clients 300 --posts 3 --out scripts/data/ws_3.json
+
+# графики замеров (PNG в scripts/data/img/, потом перенести в docs/reports/img/)
+docker compose exec app python scripts/plot_online_feed.py \
+  --lady-json-1 scripts/data/lady_gaga_1.json --lady-json-4 scripts/data/lady_gaga_4.json \
+  --ws-json-1 scripts/data/ws_1.json --ws-json-3 scripts/data/ws_3.json \
+  --outdir scripts/data/img/
+```
+
+Проверка fallback: остановите брокер, запустите `verify_ws.py --expect-fallback`, затем
+верните брокер. Пост создаётся, лента обновляется синхронно.
+
+```bash
+docker compose stop rabbitmq
+docker compose exec app python scripts/verify_ws.py --expect-fallback
+docker compose start rabbitmq
+```
+
+Лабораторные упрощения, как и в прошлых ДЗ: креды RabbitMQ `social/social` и Grafana
+`admin/admin` заданы в compose. Если после первого запуска на новом хосте Grafana пишет
+`permission denied` при чтении провижининга, выдайте доступ к каталогам:
+`chmod -R a+rX monitoring`.
+
+Отчёт с замерами, графиками и описанием масштабирования RabbitMQ:
+[docs/reports/report_online_feed.md](docs/reports/report_online_feed.md).
+
+## ДЗ «Применение In-Memory СУБД» (Tarantool)
+
+Модуль диалогов перенесён в Tarantool: сообщения лежат в memtx-space `messages` с WAL, а
+вся логика диалога — в Lua: канонический ключ пары, запрет отправки самому себе, порядок
+и выборка. Процедуры: `dialog_send`, `dialog_list`, `dialog_import`, `dialog_count`,
+`dialog_has`. Python вызывает только их через коннектор, прямых запросов в space'ы нет.
+Tarantool входит в общий стек (порт `3301`), `app` стартует только после его healthcheck.
+
+По умолчанию диалоги работают через Tarantool. Для сравнения оставлен прежний SQL-путь к
+Citus: перед перезапуском `app` задайте `DIALOGS_BACKEND=postgres` (команды ниже).
+
+Проверки:
+
+```bash
+# сценарии API: обе стороны диалога, пустой диалог, 400/404, пустой текст
+docker compose exec app python scripts/verify_dialogs.py
+
+# сохранность после рестарта: seed -> restart Tarantool -> check
+docker compose exec app python scripts/verify_dialogs.py --phase seed
+docker compose restart tarantool
+docker compose exec app python scripts/verify_dialogs.py --phase check
+
+# 503 при остановленном хранилище
+docker compose stop tarantool
+docker compose exec app python scripts/verify_dialogs.py --expect-503
+docker compose start tarantool
+```
+
+Перенос истории из Citus (идемпотентно):
+`docker compose exec app python scripts/migrate_dialogs.py`.
+
+Замеры «до/после»: сначала baseline на Citus, затем Tarantool. Для честного сравнения
+хранилища должны быть пустыми (очистка — ниже).
+
+```bash
+# baseline: SQL/Citus
+DIALOGS_BACKEND=postgres docker compose up -d app
+docker compose exec app python scripts/dialog_load.py --seconds 120 --pairs 4 --out scripts/data/load_pg.csv
+docker compose exec app python scripts/dialog_read_bench.py --messages 1000 --seconds 30 --threads 4 --out scripts/data/read_pg.json
+docker compose exec app python scripts/dialog_read_bench.py --messages 100 --seconds 20 --threads 4 --out scripts/data/read_pg_100.json
+
+# Tarantool (по умолчанию)
+docker compose up -d app
+docker compose exec app python scripts/dialog_load.py --seconds 120 --pairs 4 --out scripts/data/load_tt.csv
+docker compose exec app python scripts/dialog_read_bench.py --messages 1000 --seconds 30 --threads 4 --out scripts/data/read_tt.json
+docker compose exec app python scripts/dialog_read_bench.py --messages 100 --seconds 20 --threads 4 --out scripts/data/read_tt_100.json
+
+# графики «до/после»
+docker compose exec app python scripts/plot_in_memory.py \
+  --load-pg scripts/data/load_pg.csv --load-tt scripts/data/load_tt.csv \
+  --read-pg scripts/data/read_pg.json --read-tt scripts/data/read_tt.json \
+  --read-pg-small scripts/data/read_pg_100.json --read-tt-small scripts/data/read_tt_100.json \
+  --outdir scripts/data/img/
+```
+
+Очистка перед прогоном: SQL-историю убирает `TRUNCATE messages` на координаторе,
+Tarantool — пересоздание volume.
+
+```bash
+docker compose exec -T coordinator psql -U postgres -d social_network -c 'TRUNCATE messages;'
+docker compose stop tarantool
+docker compose rm -sf tarantool
+docker volume rm social_tarantool_data
+docker compose up -d tarantool
+```
+
+`app` зависит от healthcheck Tarantool даже при `DIALOGS_BACKEND=postgres` — так устроен
+единый стенд. Сырые CSV/JSON замеров генерируются в `scripts/data/` (каталог в
+`.gitignore`); копия использованных в отчёте файлов лежит в `docs/reports/data/`.
+
+Дашборд `In-Memory dialogs` в Grafana показывает RPS и p95 по операциям и бэкенду.
+Методика, цифры и ограничения — в
+[отчёте](docs/reports/report_in_memory.md).
+
+## Совместимость со старыми инструкциями
+
+- `docker-compose.citus.yml` — заглушка с `include: docker-compose.yml`. Команды
+  `docker compose -f docker-compose.citus.yml ...` из отчётов прошлых ДЗ работают и
+  поднимают тот же проект `social`; отдельного стека больше нет.
+- Сервис `db` (контейнер `social_db`) — не база, а psql-клиент к `coordinator`. Он нужен,
+  чтобы работали старые команды вида `docker compose exec db psql ...` и
+  `docker exec social_db psql ...`. Реальная база данных — `coordinator`.
+- Отчёты прошлых ДЗ не переписаны: они описывают стенд на момент выполнения, а команды
+  остаются валидными через заглушку.
+
+## Обновление с прошлых стендов
+
+Старый Citus-стенд запускался отдельным проектом (имя проекта = имя каталога) с
+контейнерами `social_citus_*`. После перехода такие контейнеры могут держать порты
+5432/6379/8000/9090/3000, а команда `docker compose -f docker-compose.citus.yml down`
+теперь относится к проекту `social` и их не удалит. Перед первым запуском проверьте:
+
+```bash
+docker compose ls -a
+docker volume ls
+```
+
+Остановите и удалите найденные старые проекты по их фактическим именам, например:
+
+```bash
+docker compose -p <старое-имя> down -v
+# или, если проект уже не описан конфигом:
+docker rm -f social_citus_coordinator social_citus_worker1 social_citus_worker2 \
+  social_citus_redis social_citus_app
+```
+
+`docker compose down -v` для текущего проекта удаляет **все** его volume, включая
+`social_rabbitmq_data`, `social_prometheus_data` и `social_grafana_data`. Если нужно
+сбросить только Citus:
+
+```bash
+docker compose down
+docker volume rm social_citus_coordinator_data social_citus_worker1_data \
+  social_citus_worker2_data social_citus_worker3_data
+docker compose up -d --build
+```
 
 ## Тестирование через Postman
 
