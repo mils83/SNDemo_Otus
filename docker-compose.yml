@@ -93,6 +93,24 @@ services:
       retries: 10
       start_period: 10s
 
+  tarantool:
+    image: tarantool/tarantool:3.5.0
+    container_name: social_tarantool
+    # Образ выставляет TT_* env и уходит в режим tt/cluster-config; для
+    # одиночного узла снимаем их и запускаем бинарь с init.lua напрямую.
+    entrypoint: ["/bin/sh", "-c", "unset TT_APP_NAME TT_INSTANCE_NAME; exec /usr/bin/tarantool /opt/tarantool/init.lua"]
+    ports:
+      - "3301:3301"
+    volumes:
+      - ./tarantool:/opt/tarantool:ro
+      - tarantool_data:/var/lib/tarantool
+    healthcheck:
+      # отдельный процесс проверяет, что экземпляр слушает порт
+      test: ["CMD", "tarantool", "-e", "require('socket').tcp_connect('127.0.0.1', 3301):close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   # Совместимость, НЕ база: psql-клиент к координатору для старых команд вида
   # `docker compose exec db psql ...` и `docker exec social_db psql ...`.
   # Реальная база — coordinator. Портов и volume у сервиса нет.
@@ -285,6 +303,7 @@ volumes:
   citus_worker1_data:
   citus_worker2_data:
   citus_worker3_data:
+  tarantool_data:
   rabbitmq_data:
   prometheus_data:
   grafana_data:
