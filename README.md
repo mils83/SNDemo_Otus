@@ -258,6 +258,64 @@ docker compose start rabbitmq
 Отчёт с замерами, графиками и описанием масштабирования RabbitMQ:
 [docs/reports/report_online_feed.md](docs/reports/report_online_feed.md).
 
+## ДЗ «Применение In-Memory СУБД» (Tarantool)
+
+Модуль диалогов переведён на Tarantool: сообщения хранятся в memtx-space `messages`
+(WAL включён), а логика — канонический ключ диалога, проверка «не себе», порядок и
+выборка — живёт в Lua-процедурах `dialog_send`, `dialog_list`, `dialog_import`,
+`dialog_count`. Python вызывает только процедуры через коннектор, прямых операций
+со space'ами нет. Tarantool входит в общий стек (порт `3301`), `app` стартует только
+после его healthcheck.
+
+По умолчанию диалоги работают через Tarantool. Прежний SQL-путь к Citus оставлен как
+baseline для сравнения и включается переменной окружения:
+
+```bash
+# baseline: SQL/Citus
+DIALOGS_BACKEND=postgres docker compose up -d app
+# обратно на Tarantool (по умолчанию)
+docker compose up -d app
+```
+
+Проверки и замеры (внутри контейнера `app`):
+
+```bash
+# сценарии API: обе стороны, пустой диалог, 400/404, пустой текст
+docker compose exec app python scripts/verify_dialogs.py
+
+# проверка WAL: seed -> рестарт Tarantool -> check
+docker compose exec app python scripts/verify_dialogs.py --phase seed
+docker compose restart tarantool
+docker compose exec app python scripts/verify_dialogs.py --phase check
+
+# 503 при остановленном хранилище
+docker compose stop tarantool
+docker compose exec app python scripts/verify_dialogs.py --expect-503
+docker compose start tarantool
+
+# перенос истории из Citus в Tarantool (идемпотентно)
+docker compose exec app python scripts/migrate_dialogs.py
+
+# основной замер send+list на каждом бэкенде (по 120 с)
+docker compose exec app python scripts/dialog_load.py --seconds 120 --pairs 4 --out scripts/data/load_pg.csv
+docker compose exec app python scripts/dialog_load.py --seconds 120 --pairs 4 --out scripts/data/load_tt.csv
+
+# read-замер на фиксированной истории
+docker compose exec app python scripts/dialog_read_bench.py --messages 1000 --seconds 30 --threads 4 --out scripts/data/read_tt.json
+docker compose exec app python scripts/dialog_read_bench.py --messages 100 --seconds 20 --threads 4 --out scripts/data/read_tt_100.json
+
+# графики «до/после»
+docker compose exec app python scripts/plot_in_memory.py \
+  --load-pg scripts/data/load_pg.csv --load-tt scripts/data/load_tt.csv \
+  --read-pg scripts/data/read_pg.json --read-tt scripts/data/read_tt.json \
+  --read-pg-small scripts/data/read_pg_100.json --read-tt-small scripts/data/read_tt_100.json \
+  --outdir scripts/data/img/
+```
+
+Дашборд `In-Memory dialogs` в Grafana показывает RPS и p95 по операциям и бэкенду.
+Отчёт с методикой, цифрами и ограничениями:
+[docs/reports/report_in_memory.md](docs/reports/report_in_memory.md).
+
 ## Совместимость со старыми инструкциями
 
 - `docker-compose.citus.yml` — заглушка с `include: docker-compose.yml`. Команды
