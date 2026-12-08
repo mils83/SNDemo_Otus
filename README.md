@@ -76,7 +76,7 @@ docker compose up -d --build --remove-orphans
 
 Данные одиночного узла в шардированный стек не мигрируются: старый volume
 `social_tarantool_data` можно удалить (`docker volume rm social_tarantool_data`),
-новые узлы создадут `tarantool_data_1`/`tarantool_data_2` с пустыми space'ами.
+новые узлы создадут `social_tarantool_data_1`/`social_tarantool_data_2` с пустыми space'ами.
 
 При синхронизации файлов по scp на хосте может остаться старый дашборд
 `monitoring/grafana/dashboards/in-memory.json` (в репозитории он переименован в
@@ -339,7 +339,7 @@ docker compose exec -T tarantool-1 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; ho
 docker compose exec -T tarantool-2 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"
 ```
 
-Перенос истории из Citus (идемпотентно) выполняется в контейнере `chat`:
+Перенос истории из Citus (идемпотентен по id; требует пустого target — см. ниже) выполняется в контейнере `chat`:
 
 ```bash
 docker compose exec chat python scripts/migrate_dialogs.py

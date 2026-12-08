@@ -108,7 +108,7 @@ shard = int(md5(dialog_id).hexdigest()[:8], 16) % 2
 
 - диалогов — 10, задействованы оба узла (`tarantool-1:3301`, `tarantool-2:3301`);
 - каждое сообщение увеличило счётчик только своего узла, ответ в обратную сторону остался на том же узле;
-- накопленные счётчики узлов на момент финального `verify_chat` — 8557 и 14126 сообщений (финальный прогон шёл после нагрузочных прогонов и включает их сообщения; это не раскладка только 10 тестовых диалогов — содержательна поштучная инкрементальная проверка выше).
+- накопленные счётчики узлов на момент финального `verify_chat` (после fix wave) — 8573 и 14425 сообщений (прогон шёл после нагрузочных прогонов и включает их сообщения; это не раскладка только 10 тестовых диалогов — содержательна поштучная инкрементальная проверка выше).
 
 Смысл «эффекта Леди Гаги» здесь тот же, что в прошлых ДЗ: ключ — диалог, а не автор. Если селебрити пишет многим друзьям, это много разных `dialog_id`, и записи расходятся по всем шардам, а не концентрируются на одном. Юнит-тест `test_shard_deterministic` дополнительно проверяет, что 100 разных диалогов покрывают оба узла.
 
@@ -177,7 +177,7 @@ Prometheus собирает чат-сервис отдельным job `chat` ч
 
 ## 7. Надёжность и ошибки
 
-- **503 при недоступном хранилище.** Остановка обоих узлов Tarantool: v1 `send`/`list` и старый API через фасад отдают `503`; сценарий `verify_chat.py --expect-503` проходит. После старта узлов полный `verify_chat` снова 5/5.
+- **503 при недоступном хранилище.** Остановка обоих узлов Tarantool: v1 `send`/`list` и старый API через фасад отдают `503`; сценарий `verify_chat.py --expect-503` проходит. После старта узлов полный `verify_chat` снова 6/6.
 - **Приоритет 404.** И чат-сервис, и фасад проверяют существование получателя в `users` до обращения к хранилищу. Поэтому несуществующий получатель получает `404` даже при остановленном Tarantool; `503` — только для существующего получателя.
 - **Таймауты и сетевые ошибки.** Вызов чата ограничен `CHAT_TIMEOUT` (5 секунд). Таймаут, сетевая ошибка или 5xx чата дают старому клиенту `503 Dialog storage unavailable`. Ретраев и тихого отката на SQL нет.
 - **Ошибки валидации.** `limit` вне 1..200 и `before_id < 1` отклоняются FastAPI (422); `400` — отправка самому себе; `401` — отсутствующий/битый токен; пустой текст допустим.
@@ -195,11 +195,11 @@ Prometheus собирает чат-сервис отдельным job `chat` ч
 
 | Проверка | Команда | Результат |
 | --- | --- | --- |
-| pytest, tarantool | `docker compose exec -T app python -m pytest tests/ -v` | **85 passed**, 2 известных warning (Starlette/`httpx`, `crypt` из passlib), 5.39 s |
+| pytest, tarantool | `docker compose exec -T app python -m pytest tests/ -v` | **87 passed**, 2 известных warning (Starlette/`httpx`, `crypt` из passlib), 5.39 s |
 | pytest, postgres-baseline | `DIALOGS_BACKEND=postgres docker compose up -d chat`, затем `docker compose exec -T app python -m pytest tests/test_sharding.py tests/test_dialog_api.py -v` | **7 passed**, 4.89 s; после возврата `DIALOGS_BACKEND=tarantool` |
-| сквозные сценарии | `docker compose exec -T app python scripts/verify_chat.py` | **5/5 PASS**: v1, pagination, compatibility, request_id, sharding |
-| 503 | `docker compose stop tarantool-1 tarantool-2`, `verify_chat.py --expect-503`, `docker compose start ...` | PASS; после старта полный verify снова 5/5 |
-| TAP Lua | `docker compose exec tarantool-1 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"` (то же для `tarantool-2`) | **25/25 ok** на обоих узлах, exit 0 |
+| сквозные сценарии | `docker compose exec -T app python scripts/verify_chat.py` | **6/6 PASS**: v1, pagination (включая границы limit/before_id), compatibility, long_list (250 сообщений через старый API), request_id, sharding |
+| 503 | `docker compose stop tarantool-1 tarantool-2`, `verify_chat.py --expect-503`, `docker compose start ...` | PASS; после старта полный verify снова 6/6 |
+| TAP Lua | `docker compose exec -T tarantool-1 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"` (то же для `tarantool-2`) | **25/25 ok** на обоих узлах, exit 0 |
 | юнит-тесты | входят в общий pytest | чат-приложение, клиент фасада, слой хранения, маршрутизация, пагинация, request id, пул соединений, фасад |
 
 В фикс-волне `scenario_pagination` дополнен контрактными границами (`limit=1`, `limit=200`, `limit=201` → 422, `before_id=0` → 422), а `scenario_long_list` проверяет старый `list` на 250 сообщениях (фасад собирает его из страниц v1). На стенде эти проверки прогоняются отдельно.
