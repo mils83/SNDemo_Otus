@@ -40,25 +40,44 @@ local function dialog_send(sender, recipient, text)
         return { ok = false, error = 'self' }
     end
     local id = box.sequence.message_id:next()
+    -- created_at фиксируем один раз: то же значение уходит в space и клиенту,
+    -- чтобы ответ 201 не разошёлся с сохранённой строкой на границе секунды.
+    local created_at = os.time()
     messages:insert({
         id,
         dialog_id(sender, recipient),
         sender,
         recipient,
         text or '',
-        os.time(),
+        created_at,
     })
-    return { ok = true, id = id }
+    return { ok = true, id = id, created_at = created_at }
 end
 
-local function dialog_list(a, b)
+-- Новые сообщения первыми (newest-first). limit/before_id — курсорная
+-- пагинация: before_id отсекает уже выданное (id >= before_id), а чтение
+-- limit + 1 строки позволяет клиенту вычислить has_more. Без limit
+-- возвращается весь диалог.
+local function dialog_list(a, b, limit, before_id)
     local result = {}
-    for _, row in ipairs(messages.index.dialog:select({ dialog_id(a, b) })) do
-        table.insert(result, {
-            ['from'] = tostring(row.sender_id),
-            to = tostring(row.recipient_id),
-            text = row.text,
-        })
+    local max_rows = limit and (limit + 1) or nil
+    for _, row in messages.index.dialog:pairs({ dialog_id(a, b) },
+            { iterator = 'REQ' }) do
+        if before_id == nil or row.id < before_id then
+            table.insert(result, {
+                id = row.id,
+                ['from'] = tostring(row.sender_id),
+                to = tostring(row.recipient_id),
+                text = row.text,
+                created_at = row.created_at,
+            })
+            if max_rows ~= nil and #result >= max_rows then
+                break
+            end
+        end
+    end
+    if limit ~= nil and #result > limit then
+        result[#result] = nil
     end
     return result
 end
