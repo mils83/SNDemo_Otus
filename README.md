@@ -260,30 +260,22 @@ docker compose start rabbitmq
 
 ## ДЗ «Применение In-Memory СУБД» (Tarantool)
 
-Модуль диалогов переведён на Tarantool: сообщения хранятся в memtx-space `messages`
-(WAL включён), а логика — канонический ключ диалога, проверка «не себе», порядок и
-выборка — живёт в Lua-процедурах `dialog_send`, `dialog_list`, `dialog_import`,
-`dialog_count`. Python вызывает только процедуры через коннектор, прямых операций
-со space'ами нет. Tarantool входит в общий стек (порт `3301`), `app` стартует только
-после его healthcheck.
+Модуль диалогов перенесён в Tarantool: сообщения лежат в memtx-space `messages` с WAL, а
+вся логика диалога — в Lua: канонический ключ пары, запрет отправки самому себе, порядок
+и выборка. Процедуры: `dialog_send`, `dialog_list`, `dialog_import`, `dialog_count`,
+`dialog_has`. Python вызывает только их через коннектор, прямых запросов в space'ы нет.
+Tarantool входит в общий стек (порт `3301`), `app` стартует только после его healthcheck.
 
-По умолчанию диалоги работают через Tarantool. Прежний SQL-путь к Citus оставлен как
-baseline для сравнения и включается переменной окружения:
+По умолчанию диалоги работают через Tarantool. Для сравнения оставлен прежний SQL-путь к
+Citus: перед перезапуском `app` задайте `DIALOGS_BACKEND=postgres` (команды ниже).
 
-```bash
-# baseline: SQL/Citus
-DIALOGS_BACKEND=postgres docker compose up -d app
-# обратно на Tarantool (по умолчанию)
-docker compose up -d app
-```
-
-Проверки и замеры (внутри контейнера `app`):
+Проверки:
 
 ```bash
-# сценарии API: обе стороны, пустой диалог, 400/404, пустой текст
+# сценарии API: обе стороны диалога, пустой диалог, 400/404, пустой текст
 docker compose exec app python scripts/verify_dialogs.py
 
-# проверка WAL: seed -> рестарт Tarantool -> check
+# сохранность после рестарта: seed -> restart Tarantool -> check
 docker compose exec app python scripts/verify_dialogs.py --phase seed
 docker compose restart tarantool
 docker compose exec app python scripts/verify_dialogs.py --phase check
@@ -292,11 +284,15 @@ docker compose exec app python scripts/verify_dialogs.py --phase check
 docker compose stop tarantool
 docker compose exec app python scripts/verify_dialogs.py --expect-503
 docker compose start tarantool
+```
 
-# перенос истории из Citus в Tarantool (идемпотентно)
-docker compose exec app python scripts/migrate_dialogs.py
+Перенос истории из Citus (идемпотентно):
+`docker compose exec app python scripts/migrate_dialogs.py`.
 
-# основной замер send+list на каждом бэкенде (по 120 с)
+Замеры «до/после»: сначала baseline на Citus, затем Tarantool. Для честного сравнения
+хранилища должны быть пустыми (очистка — ниже).
+
+```bash
 # baseline: SQL/Citus
 DIALOGS_BACKEND=postgres docker compose up -d app
 docker compose exec app python scripts/dialog_load.py --seconds 120 --pairs 4 --out scripts/data/load_pg.csv
@@ -317,8 +313,8 @@ docker compose exec app python scripts/plot_in_memory.py \
   --outdir scripts/data/img/
 ```
 
-Для честного сравнения прогоны делаются на пустых хранилищах. SQL-историю очищает
-`TRUNCATE messages` на координаторе, Tarantool — пересоздание volume:
+Очистка перед прогоном: SQL-историю убирает `TRUNCATE messages` на координаторе,
+Tarantool — пересоздание volume.
 
 ```bash
 docker compose exec -T coordinator psql -U postgres -d social_network -c 'TRUNCATE messages;'
@@ -328,14 +324,13 @@ docker volume rm social_tarantool_data
 docker compose up -d tarantool
 ```
 
-`app` зависит от healthcheck Tarantool даже при `DIALOGS_BACKEND=postgres` — стенд
-единый, и это осознанно. Сырые CSV/JSON замеров генерируются в `scripts/data/`
-(каталог в `.gitignore`); копия использованных в отчёте файлов лежит в
-`docs/reports/data/`.
+`app` зависит от healthcheck Tarantool даже при `DIALOGS_BACKEND=postgres` — так устроен
+единый стенд. Сырые CSV/JSON замеров генерируются в `scripts/data/` (каталог в
+`.gitignore`); копия использованных в отчёте файлов лежит в `docs/reports/data/`.
 
 Дашборд `In-Memory dialogs` в Grafana показывает RPS и p95 по операциям и бэкенду.
-Отчёт с методикой, цифрами и ограничениями:
-[docs/reports/report_in_memory.md](docs/reports/report_in_memory.md).
+Методика, цифры и ограничения — в
+[отчёте](docs/reports/report_in_memory.md).
 
 ## Совместимость со старыми инструкциями
 
