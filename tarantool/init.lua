@@ -67,9 +67,11 @@ local function dialog_import(rows)
     local imported = 0
     local max_id = 0
     for _, row in ipairs(rows) do
+        -- Канонический ключ всегда вычисляем сами: внешний dialog_id
+        -- мог бы не совпасть с парой и «спрятать» сообщение от dialog_list.
         messages:replace({
             row.id,
-            row.dialog_id or dialog_id(row.sender, row.recipient),
+            dialog_id(row.sender, row.recipient),
             row.sender,
             row.recipient,
             row.text or '',
@@ -93,17 +95,34 @@ local function dialog_count()
     return { count = messages:len() }
 end
 
+local function dialog_has(id)
+    return { exists = messages:get(id) ~= nil }
+end
+
 rawset(_G, 'dialog_send', dialog_send)
 rawset(_G, 'dialog_list', dialog_list)
 rawset(_G, 'dialog_import', dialog_import)
 rawset(_G, 'dialog_count', dialog_count)
+rawset(_G, 'dialog_has', dialog_has)
 
-for _, name in ipairs({ 'dialog_send', 'dialog_list', 'dialog_import', 'dialog_count' }) do
+local functions = { 'dialog_send', 'dialog_list', 'dialog_import',
+                    'dialog_count', 'dialog_has' }
+for _, name in ipairs(functions) do
     box.schema.func.create(name, { if_not_exists = true })
 end
 
 box.schema.user.create('dialog', { password = 'dialog', if_not_exists = true })
-box.schema.user.grant('dialog', 'read,write,execute', 'universe', nil,
+-- Права только на нужный space и процедуры; старые universe-права снимаем,
+-- если они остались с предыдущего запуска init.lua.
+pcall(box.schema.user.revoke, 'dialog', 'read,write,execute', 'universe')
+box.schema.user.grant('dialog', 'read,write', 'space', 'messages',
                       { if_not_exists = true })
+box.schema.user.grant('dialog', 'write', 'sequence', 'message_id',
+                      { if_not_exists = true })
+for _, name in ipairs(functions) do
+    box.schema.user.grant('dialog', 'execute', 'function', name,
+                          { if_not_exists = true })
+end
+pcall(box.schema.user.revoke, 'guest', 'read,write,execute', 'universe')
 
 print('tarantool: dialog UDF ready')

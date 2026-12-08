@@ -134,6 +134,7 @@ UDF (имена без точек, регистрируются в `_G` и че�
 | `dialog_list` | `a, b` | массив `{from, to, text}` (строки, хронологически) |
 | `dialog_import` | массив `{id, sender, recipient, text, created_at}` | `{ok=true, imported=n}` |
 | `dialog_count` | — | `{count=n}` (read-only, для миграции и health) |
+| `dialog_has` | `id` | `{exists=bool}` (read-only, проверка миграции) |
 
 Правила внутри UDF: канонический `dialog_id = min(a,b)..':'..max(a,b)`; `sender ==
 recipient` — ошибка `self`; пустой текст разрешён (текущий контракт API его принимает,

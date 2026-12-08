@@ -25,12 +25,12 @@
     {
       "id": 2,
       "type": "timeseries",
-      "title": "p95 времени ответа по операциям и бэкенду",
+      "title": "p95 хранилища диалогов по операциям и бэкенду",
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum by (le, op, backend) (rate(dialog_request_seconds_bucket[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le, op, backend) (rate(dialog_request_seconds_bucket[$__rate_interval])))",
           "legendFormat": "{{op}} / {{backend}}"
         }
       ],

@@ -58,6 +58,34 @@ def test_backend_env(monkeypatch):
     assert dialog_store.backend() == "postgres"
 
 
+def test_backend_unknown(monkeypatch):
+    monkeypatch.setenv("DIALOGS_BACKEND", "postgresql")
+    with pytest.raises(ValueError):
+        dialog_store.backend()
+
+
+def test_tt_call_network_error_resets(monkeypatch):
+    class FakeConn:
+        def call(self, *args):
+            raise dialog_store.tarantool.error.NetworkError("boom")
+
+    monkeypatch.setattr(dialog_store, "_tt", lambda: FakeConn())
+    dialog_store._local.conn = object()
+    with pytest.raises(dialog_store.BackendUnavailable):
+        dialog_store._tt_call("dialog_send", (1, 2, "x"))
+    assert getattr(dialog_store._local, "conn", None) is None
+
+
+def test_tt_call_database_error_is_500(monkeypatch):
+    class FakeConn:
+        def call(self, *args):
+            raise dialog_store.tarantool.error.DatabaseError(1, "bad")
+
+    monkeypatch.setattr(dialog_store, "_tt", lambda: FakeConn())
+    with pytest.raises(RuntimeError):
+        dialog_store._tt_call("dialog_send", (1, 2, "x"))
+
+
 def test_send_self_tarantool(monkeypatch):
     monkeypatch.setenv("DIALOGS_BACKEND", "tarantool")
     monkeypatch.setattr(dialog_store, "_tt_call",

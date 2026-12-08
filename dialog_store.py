@@ -32,7 +32,11 @@ class BackendUnavailable(Exception):
 
 
 def backend() -> str:
-    return os.getenv("DIALOGS_BACKEND", "tarantool").strip().lower()
+    value = os.getenv("DIALOGS_BACKEND", "tarantool").strip().lower()
+    if value not in ("postgres", "tarantool"):
+        raise ValueError(
+            f"DIALOGS_BACKEND={value!r}: ожидается 'postgres' или 'tarantool'")
+    return value
 
 
 # --- Tarantool --------------------------------------------------------------
@@ -43,6 +47,9 @@ TARANTOOL_HOST = os.getenv("TARANTOOL_HOST", "localhost")
 TARANTOOL_PORT = int(os.getenv("TARANTOOL_PORT", "3301"))
 TARANTOOL_USER = os.getenv("TARANTOOL_USER", "dialog")
 TARANTOOL_PASSWORD = os.getenv("TARANTOOL_PASSWORD", "dialog")
+# Без таймаутов зависший сервер держал бы поток FastAPI неограниченно.
+TARANTOOL_CONNECT_TIMEOUT = float(os.getenv("TARANTOOL_CONNECT_TIMEOUT", "3"))
+TARANTOOL_SOCKET_TIMEOUT = float(os.getenv("TARANTOOL_SOCKET_TIMEOUT", "5"))
 
 
 def _is_closed(conn) -> bool:
@@ -55,9 +62,12 @@ def _tt():
     conn = getattr(_local, "conn", None)
     if conn is not None and not _is_closed(conn):
         return conn
-    conn = tarantool.connect(
+    # Connection, а не удобный connect(): только он принимает таймауты.
+    conn = tarantool.Connection(
         host=TARANTOOL_HOST, port=TARANTOOL_PORT,
         user=TARANTOOL_USER, password=TARANTOOL_PASSWORD,
+        connection_timeout=TARANTOOL_CONNECT_TIMEOUT,
+        socket_timeout=TARANTOOL_SOCKET_TIMEOUT,
     )
     _local.conn = conn
     return conn
@@ -74,17 +84,23 @@ def _reset_tt() -> None:
 
 
 def _tt_call(name: str, args: tuple):
-    """Вызов UDF; возвращает список возвращённых значений (Response.data)."""
+    """Вызов UDF; возвращает список возвращённых значений (Response.data).
+
+    503 (BackendUnavailable) — только для сетевых ошибок/таймаутов; ошибки
+    UDF/прав/данных — 500, соединение при этом не рвём."""
     try:
         response = _tt().call(name, args)
         data = getattr(response, "data", None)
         if data is None:
             data = response.body or []
         return data
-    except (tarantool.error.Error, OSError) as exc:
+    except (tarantool.error.NetworkError, OSError) as exc:
         logger.warning("tarantool %s недоступен: %s", name, exc)
         _reset_tt()
         raise BackendUnavailable(str(exc)) from exc
+    except tarantool.error.Error as exc:
+        logger.error("tarantool %s: ошибка выполнения: %s", name, exc)
+        raise RuntimeError(f"dialog UDF {name}: {exc}") from exc
 
 
 def _payload(result) -> dict:

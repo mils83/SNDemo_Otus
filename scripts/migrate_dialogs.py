@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """Перенос истории диалогов из Citus (messages) в Tarantool через UDF.
 
-    docker compose exec app python scripts/migrate_dialogs.py
+    docker compose exec app python scripts/migrate_dialogs.py [--limit N]
 
 Читает распределённую messages с координатора батчами по id, вызывает
-`dialog_import` (upsert по id) и сверяет результат с `dialog_count`.
-Повторный запуск безопасен: уже перенесённые сообщения заменяются теми же
-данными, sequence в Tarantool не уменьшается.
+`dialog_import` (upsert по id), проверяет существование импортированных id
+через `dialog_has` и сверяет полный диалог через `dialog_list`.
+Повторный запуск безопасен: строки заменяются по id, sequence не уменьшается.
 """
 import argparse
 import os
@@ -27,6 +27,10 @@ SOURCE_SQL = (
     "extract(epoch FROM created_at) AS created_at "
     "FROM messages WHERE id > %s ORDER BY id LIMIT %s"
 )
+DIALOG_SQL = (
+    "SELECT sender_id, recipient_id, text FROM messages "
+    "WHERE dialog_id = %s ORDER BY id"
+)
 
 
 def tt_call(conn, name: str, args: tuple):
@@ -40,24 +44,28 @@ def tt_count(conn) -> int:
     return int(payload[0]["count"]) if payload else 0
 
 
+def tt_has(conn, message_id: int) -> bool:
+    payload = tt_call(conn, "dialog_has", (message_id,))
+    return bool(payload[0]["exists"]) if payload else False
+
+
 def fetch_batch(cursor, last_id: int, batch: int) -> list:
     cursor.execute(SOURCE_SQL, (last_id, batch))
     return cursor.fetchall()
 
 
-def check_sample(tt_conn, rows: list) -> None:
-    """Сверка одного диалога: порядок и тексты должны совпасть."""
-    if not rows:
+def check_dialog(cursor, tt_conn, dialog_key: str) -> None:
+    """Полная сверка одного диалога: отправители, получатели и тексты."""
+    cursor.execute(DIALOG_SQL, (dialog_key,))
+    source = [(str(r["sender_id"]), str(r["recipient_id"]), r["text"])
+              for r in cursor.fetchall()]
+    if not source:
         return
-    dialog = rows[0]
-    a, b = dialog["sender_id"], dialog["recipient_id"]
-    expected = []
-    for row in rows:
-        if {row["sender_id"], row["recipient_id"]} == {a, b}:
-            expected.append(row["text"])
+    a, b = int(source[0][0]), int(source[0][1])
     payload = tt_call(tt_conn, "dialog_list", (a, b))
-    actual = [m["text"] for m in (payload[0] if payload else [])]
-    assert actual == expected, f"диалог {a}:{b}: {actual} != {expected}"
+    actual = [(m["from"], m["to"], m["text"]) for m in (payload[0] if payload else [])]
+    assert actual == source, f"диалог {dialog_key}: перенос не совпал"
+    print(f"сверен диалог {dialog_key}: {len(source)} сообщений")
 
 
 def main() -> None:
@@ -67,55 +75,69 @@ def main() -> None:
                         help="перенести не более N сообщений (для проверки)")
     args = parser.parse_args()
 
-    tt_conn = tarantool.connect(
+    tt_conn = tarantool.Connection(
         host=TARANTOOL_HOST, port=TARANTOOL_PORT,
         user=TARANTOOL_USER, password=TARANTOOL_PASSWORD,
+        connection_timeout=3, socket_timeout=10,
     )
-    before = tt_count(tt_conn)
-
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    last_id = 0
-    imported = 0
-    sample_rows = []
     try:
-        while True:
-            rows = fetch_batch(cursor, last_id, args.batch)
-            if not rows:
-                break
-            payload = [
-                {
-                    "id": r["id"],
-                    "sender": r["sender_id"],
-                    "recipient": r["recipient_id"],
-                    "text": r["text"],
-                    "created_at": float(r["created_at"]),
-                }
-                for r in rows
-            ]
-            result = tt_call(tt_conn, "dialog_import", (payload,))
-            imported += int(result[0]["imported"]) if result else 0
-            last_id = rows[-1]["id"]
-            if not sample_rows:
-                sample_rows = [dict(r) for r in rows[:50]]
-            if args.limit and imported >= args.limit:
-                break
-            print(f"перенесено: {imported}, последний id: {last_id}")
+        before = tt_count(tt_conn)
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        last_id = 0
+        imported = 0
+        verified = set()
+        sample_dialog = None
+        try:
+            while True:
+                batch = args.batch
+                if args.limit is not None:
+                    batch = min(batch, args.limit - imported)
+                    if batch <= 0:
+                        break
+                rows = fetch_batch(cursor, last_id, batch)
+                if not rows:
+                    break
+                payload = [
+                    {
+                        "id": r["id"],
+                        "sender": r["sender_id"],
+                        "recipient": r["recipient_id"],
+                        "text": r["text"],
+                        "created_at": float(r["created_at"]),
+                    }
+                    for r in rows
+                ]
+                result = tt_call(tt_conn, "dialog_import", (payload,))
+                imported += int(result[0]["imported"]) if result else 0
+                last_id = rows[-1]["id"]
+                for row in rows:
+                    verified.add(row["id"])
+                    assert tt_has(tt_conn, row["id"]), \
+                        f"id {row['id']} не найден в Tarantool после импорта"
+                if sample_dialog is None:
+                    sample_dialog = f"{min(rows[0]['sender_id'], rows[0]['recipient_id'])}:" \
+                                    f"{max(rows[0]['sender_id'], rows[0]['recipient_id'])}"
+                after_batch = tt_count(tt_conn)
+                assert after_batch >= len(verified), \
+                    f"в Tarantool {after_batch} < проверенных {len(verified)}"
+                print(f"перенесено: {imported}, последний id: {last_id}")
+            if imported == 0:
+                print("нечего переносить")
+                return
+            check_dialog(cursor, tt_conn, sample_dialog)
+        finally:
+            cursor.close()
+            put_db_connection(conn)
+
+        after = tt_count(tt_conn)
+        assert after >= before, f"число сообщений уменьшилось: {before} -> {after}"
+        assert len(verified) == imported, \
+            f"проверено {len(verified)} id из {imported}"
+        print(f"PASS: импортировано {imported}, проверено {len(verified)}, "
+              f"в Tarantool было {before}, стало {after}")
     finally:
-        cursor.close()
-        put_db_connection(conn)
-
-    if imported == 0:
-        print("нечего переносить")
         tt_conn.close()
-        return
-
-    check_sample(tt_conn, sample_rows)
-    after = tt_count(tt_conn)
-    assert after >= before, f"число сообщений уменьшилось: {before} -> {after}"
-    assert after >= imported, f"в Tarantool {after} сообщений, импортировано {imported}"
-    print(f"PASS: импортировано {imported}, в Tarantool было {before}, стало {after}")
-    tt_conn.close()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,11 @@
+{
+  "backend": "tarantool",
+  "messages": 100,
+  "seconds": 20.0,
+  "threads": 4,
+  "requests": 6678,
+  "rps": 333.9,
+  "p50_ms": 12.13,
+  "p95_ms": 17.34,
+  "errors": 0
+}

@@ -297,10 +297,15 @@ docker compose start tarantool
 docker compose exec app python scripts/migrate_dialogs.py
 
 # основной замер send+list на каждом бэкенде (по 120 с)
+# baseline: SQL/Citus
+DIALOGS_BACKEND=postgres docker compose up -d app
 docker compose exec app python scripts/dialog_load.py --seconds 120 --pairs 4 --out scripts/data/load_pg.csv
-docker compose exec app python scripts/dialog_load.py --seconds 120 --pairs 4 --out scripts/data/load_tt.csv
+docker compose exec app python scripts/dialog_read_bench.py --messages 1000 --seconds 30 --threads 4 --out scripts/data/read_pg.json
+docker compose exec app python scripts/dialog_read_bench.py --messages 100 --seconds 20 --threads 4 --out scripts/data/read_pg_100.json
 
-# read-замер на фиксированной истории
+# Tarantool (по умолчанию)
+docker compose up -d app
+docker compose exec app python scripts/dialog_load.py --seconds 120 --pairs 4 --out scripts/data/load_tt.csv
 docker compose exec app python scripts/dialog_read_bench.py --messages 1000 --seconds 30 --threads 4 --out scripts/data/read_tt.json
 docker compose exec app python scripts/dialog_read_bench.py --messages 100 --seconds 20 --threads 4 --out scripts/data/read_tt_100.json
 
@@ -311,6 +316,22 @@ docker compose exec app python scripts/plot_in_memory.py \
   --read-pg-small scripts/data/read_pg_100.json --read-tt-small scripts/data/read_tt_100.json \
   --outdir scripts/data/img/
 ```
+
+Для честного сравнения прогоны делаются на пустых хранилищах. SQL-историю очищает
+`TRUNCATE messages` на координаторе, Tarantool — пересоздание volume:
+
+```bash
+docker compose exec -T coordinator psql -U postgres -d social_network -c 'TRUNCATE messages;'
+docker compose stop tarantool
+docker compose rm -sf tarantool
+docker volume rm social_tarantool_data
+docker compose up -d tarantool
+```
+
+`app` зависит от healthcheck Tarantool даже при `DIALOGS_BACKEND=postgres` — стенд
+единый, и это осознанно. Сырые CSV/JSON замеров генерируются в `scripts/data/`
+(каталог в `.gitignore`); копия использованных в отчёте файлов лежит в
+`docs/reports/data/`.
 
 Дашборд `In-Memory dialogs` в Grafana показывает RPS и p95 по операциям и бэкенду.
 Отчёт с методикой, цифрами и ограничениями:
