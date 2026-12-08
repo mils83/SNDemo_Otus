@@ -108,7 +108,7 @@ shard = int(md5(dialog_id).hexdigest()[:8], 16) % 2
 
 - диалогов — 10, задействованы оба узла (`tarantool-1:3301`, `tarantool-2:3301`);
 - каждое сообщение увеличило счётчик только своего узла, ответ в обратную сторону остался на том же узле;
-- накопленные счётчики узлов после прогона — 8557 и 14126 сообщений (это суммарные значения за весь `verify_chat`, а не раскладка только 10 тестовых диалогов; инкрементальная проверка выше и является содержательной).
+- накопленные счётчики узлов на момент финального `verify_chat` — 8557 и 14126 сообщений (финальный прогон шёл после нагрузочных прогонов и включает их сообщения; это не раскладка только 10 тестовых диалогов — содержательна поштучная инкрементальная проверка выше).
 
 Смысл «эффекта Леди Гаги» здесь тот же, что в прошлых ДЗ: ключ — диалог, а не автор. Если селебрити пишет многим друзьям, это много разных `dialog_id`, и записи расходятся по всем шардам, а не концентрируются на одном. Юнит-тест `test_shard_deterministic` дополнительно проверяет, что 100 разных диалогов покрывают оба узла.
 
@@ -155,10 +155,17 @@ docker compose up -d --scale chat=1    # возврат к одному инст
 | `social-chat-1` (тёплый) | 5268 | 5268 | 0 | 0 |
 | `social-chat-2`, первый холодный запуск (до фикса пула) | 5039 | 5039 | 3 | 3 |
 | `social-chat-2`, повторный тёплый запуск | 5045 | 5045 | 0 | 0 |
-| после фикса: `social-chat-1`, холодный старт | 3150 | 3150 | 0 | 0 |
-| после фикса: `social-chat-2`, холодный старт | 3113 | 3113 | 0 | 0 |
 
-Первый холодный прогон вскрыл дефект инициализации пула соединений: параллельные запросы на свежем инстансе получали 500 `PoolError: trying to put unkeyed connection`. Исправлено в `database.py` (потокобезопасная инициализация пула и возврат master-соединения в пул-владелец), добавлены юнит-тесты. После фикса оба инстанса были пересозданы и одновременно нагружены с холодного старта — 3150 и 3113 запросов каждого типа, ноль ошибок; `PoolError` и `status=500` в логах отсутствуют.
+Первый холодный прогон вскрыл дефект инициализации пула соединений: параллельные запросы на свежем инстансе получали 500 `PoolError: trying to put unkeyed connection`. Исправлено в `database.py` (потокобезопасная инициализация пула и возврат master-соединения в пул-владелец), добавлены юнит-тесты.
+
+Отдельно проверен холодный старт после фикса: оба инстанса пересозданы и нагружены одновременно, по 15 секунд и 2 пары на инстанс — нагрузка меньше, чем в таблице выше, поэтому абсолютные числа ниже:
+
+| Инстанс (после фикса, холодный старт) | send | list | errors_send | errors_list |
+| --- | --- | --- | --- | --- |
+| `social-chat-1` | 3150 | 3150 | 0 | 0 |
+| `social-chat-2` | 3113 | 3113 | 0 | 0 |
+
+`PoolError` и `status=500` в логах отсутствуют.
 
 Prometheus собирает чат-сервис отдельным job `chat` через DNS-дискавери, поэтому `--scale` добавляет цели без перезапуска. Дашборд Grafana «Chat service» показывает RPS, p95, ошибки и суммарные запросы по операциям и бэкенду.
 
@@ -187,7 +194,7 @@ Prometheus собирает чат-сервис отдельным job `chat` ч
 | Проверка | Команда | Результат |
 | --- | --- | --- |
 | pytest, tarantool | `docker compose exec -T app python -m pytest tests/ -v` | **85 passed**, 2 известных warning (Starlette/`httpx`, `crypt` из passlib), 5.39 s |
-| pytest, postgres-baseline | `DIALOGS_BACKEND=postgres docker compose up -d chat`, затем `pytest tests/test_sharding.py tests/test_dialog_api.py -v` | **7 passed**, 4.89 s; после возврата `DIALOGS_BACKEND=tarantool` |
+| pytest, postgres-baseline | `DIALOGS_BACKEND=postgres docker compose up -d chat`, затем `docker compose exec -T app python -m pytest tests/test_sharding.py tests/test_dialog_api.py -v` | **7 passed**, 4.89 s; после возврата `DIALOGS_BACKEND=tarantool` |
 | сквозные сценарии | `docker compose exec -T app python scripts/verify_chat.py` | **5/5 PASS**: v1, pagination, compatibility, request_id, sharding |
 | 503 | `docker compose stop tarantool-1 tarantool-2`, `verify_chat.py --expect-503`, `docker compose start ...` | PASS; после старта полный verify снова 5/5 |
 | TAP Lua | `docker compose exec tarantool-1 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"` (то же для `tarantool-2`) | **25/25 ok** на обоих узлах, exit 0 |
@@ -205,4 +212,4 @@ docker compose exec tarantool-1 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostn
 docker compose exec tarantool-2 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"
 ```
 
-Запуск, примеры curl для v1, демонстрация `X-Request-Id`, переключение бэкенда, нагрузка и `--scale chat=N` — в README, раздел «ДЗ „Разделение монолита на сервисы"».
+Запуск, примеры curl для v1, демонстрация `X-Request-Id`, переключение бэкенда, нагрузка и `--scale chat=N` — в README, раздел «ДЗ „Разделение монолита на сервисы“».
