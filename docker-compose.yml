@@ -1,5 +1,6 @@
 # Единый стек: Citus-координатор и воркеры (распределённая messages),
-# Redis, RabbitMQ, API, воркер ленты, WebSocket, мониторинг.
+# Redis, RabbitMQ, API, воркер ленты, WebSocket, чат-сервис и два узла
+# Tarantool, мониторинг.
 # Канонический запуск: docker compose --profile monitoring up -d --build.
 # Профили: scale — третий воркер для решардинга; monitoring — экспортеры,
 #          Prometheus и Grafana.
@@ -93,9 +94,9 @@ services:
       retries: 10
       start_period: 10s
 
-  tarantool:
+  tarantool-1:
     image: tarantool/tarantool:3.5.0
-    container_name: social_tarantool
+    container_name: social_tarantool_1
     # Образ выставляет TT_* env и уходит в режим tt/cluster-config; для
     # одиночного узла снимаем их и запускаем бинарь с init.lua напрямую.
     entrypoint: ["/bin/sh", "-c", "unset TT_APP_NAME TT_INSTANCE_NAME; exec /usr/bin/tarantool /opt/tarantool/init.lua"]
@@ -103,7 +104,7 @@ services:
       - "3301:3301"
     volumes:
       - ./tarantool:/opt/tarantool:ro
-      - tarantool_data:/var/lib/tarantool
+      - tarantool_data_1:/var/lib/tarantool
     healthcheck:
       # TT_* env уводят tarantool в режим cluster-config, поэтому снимаем их
       # и отдельным процессом проверяем, что экземпляр слушает порт.
@@ -111,6 +112,58 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  tarantool-2:
+    image: tarantool/tarantool:3.5.0
+    container_name: social_tarantool_2
+    # Второй узел шардирования: тот же init.lua, свой volume и host-порт.
+    entrypoint: ["/bin/sh", "-c", "unset TT_APP_NAME TT_INSTANCE_NAME; exec /usr/bin/tarantool /opt/tarantool/init.lua"]
+    ports:
+      - "3302:3301"
+    volumes:
+      - ./tarantool:/opt/tarantool:ro
+      - tarantool_data_2:/var/lib/tarantool
+    healthcheck:
+      test: ["CMD", "sh", "-c", "unset TT_APP_NAME TT_INSTANCE_NAME; tarantool -e \"require('socket').tcp_connect('127.0.0.1', 3301):close()\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  chat:
+    build: .
+    # Без container_name: масштабируется (--scale chat=3), порты 8100-8102.
+    command: ["uvicorn", "chat.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      # Проверка получателя и postgres-baseline ходят в координатор.
+      DB_HOST: coordinator
+      DB_PORT: 5432
+      DB_NAME: social_network
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      # Бэкенд диалогов: tarantool по умолчанию, postgres — baseline.
+      DIALOGS_BACKEND: ${DIALOGS_BACKEND:-tarantool}
+      # Шардирование по dialog_id между двумя узлами Tarantool.
+      TARANTOOL_NODES: tarantool-1:3301,tarantool-2:3301
+      # Общий с монолитом секрет: токены выписывает app, проверяет chat.
+      JWT_SECRET: ${JWT_SECRET:-super-secret-key-change-in-production}
+    ports:
+      - "8100-8102:8000"
+    volumes:
+      - ./scripts:/app/scripts
+      - ./tests:/app/tests
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      coordinator:
+        condition: service_healthy
+      tarantool-1:
+        condition: service_healthy
+      tarantool-2:
+        condition: service_healthy
 
   # Совместимость, НЕ база: psql-клиент к координатору для старых команд вида
   # `docker compose exec db psql ...` и `docker exec social_db psql ...`.
@@ -174,12 +227,10 @@ services:
       REPLICA_URLS: ""
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: amqp://social:social@rabbitmq:5672/
-      # Бэкенд диалогов: tarantool по умолчанию, postgres — baseline.
-      DIALOGS_BACKEND: ${DIALOGS_BACKEND:-tarantool}
-      TARANTOOL_HOST: tarantool
-      TARANTOOL_PORT: 3301
-      TARANTOOL_USER: dialog
-      TARANTOOL_PASSWORD: dialog
+      # Фасад /dialog/* проксирует в отдельный чат-сервис.
+      CHAT_URL: http://chat:8000
+      # Общий с chat секрет: токены выписывает монолит, проверяют оба.
+      JWT_SECRET: ${JWT_SECRET:-super-secret-key-change-in-production}
     ports:
       - "8000:8000"
     volumes:
@@ -190,7 +241,7 @@ services:
     depends_on:
       coordinator:
         condition: service_healthy
-      tarantool:
+      chat:
         condition: service_healthy
       redis:
         condition: service_started
@@ -289,6 +340,7 @@ services:
       # а не только экспортеры БД.
       - rabbitmq
       - app
+      - chat
       - worker
       - ws
 
@@ -312,7 +364,8 @@ volumes:
   citus_worker1_data:
   citus_worker2_data:
   citus_worker3_data:
-  tarantool_data:
+  tarantool_data_1:
+  tarantool_data_2:
   rabbitmq_data:
   prometheus_data:
   grafana_data:
