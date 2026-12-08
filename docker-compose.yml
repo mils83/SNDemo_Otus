@@ -173,6 +173,12 @@ services:
       REPLICA_URLS: ""
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: amqp://social:social@rabbitmq:5672/
+      # Бэкенд диалогов: tarantool по умолчанию, postgres — baseline.
+      DIALOGS_BACKEND: ${DIALOGS_BACKEND:-tarantool}
+      TARANTOOL_HOST: tarantool
+      TARANTOOL_PORT: 3301
+      TARANTOOL_USER: dialog
+      TARANTOOL_PASSWORD: dialog
     ports:
       - "8000:8000"
     volumes:
