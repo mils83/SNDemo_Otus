@@ -105,8 +105,9 @@ services:
       - ./tarantool:/opt/tarantool:ro
       - tarantool_data:/var/lib/tarantool
     healthcheck:
-      # отдельный процесс проверяет, что экземпляр слушает порт
-      test: ["CMD", "tarantool", "-e", "require('socket').tcp_connect('127.0.0.1', 3301):close()"]
+      # TT_* env уводят tarantool в режим cluster-config, поэтому снимаем их
+      # и отдельным процессом проверяем, что экземпляр слушает порт.
+      test: ["CMD", "sh", "-c", "unset TT_APP_NAME TT_INSTANCE_NAME; tarantool -e \"require('socket').tcp_connect('127.0.0.1', 3301):close()\""]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -188,6 +189,8 @@ services:
       - ./tests:/app/tests
     depends_on:
       coordinator:
+        condition: service_healthy
+      tarantool:
         condition: service_healthy
       redis:
         condition: service_started
