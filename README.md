@@ -13,8 +13,8 @@
 ### Стек в Docker
 
 Команды выполняются из корня проекта. Основной стек — Citus (координатор и два
-воркера), Redis, RabbitMQ, API, воркер ленты и WebSocket-сервис. Prometheus и Grafana
-подключаются профилем `monitoring`:
+воркера), Redis, RabbitMQ, API, чат-сервис, два узла Tarantool, воркер ленты и
+WebSocket-сервис. Prometheus и Grafana подключаются профилем `monitoring`:
 
 ```bash
 # без мониторинга
@@ -26,13 +26,27 @@ docker compose --profile monitoring up -d --build
 
 | Сервис | Адрес (локально) | Назначение |
 | --- | --- | --- |
-| app (REST API) | http://localhost:8000 | FastAPI, Swagger UI `/docs` |
-| coordinator | localhost:5432 | координатор Citus; здесь `users/friends/posts`, `messages` распределена |
+| app (REST API) | http://localhost:8000 | FastAPI, Swagger UI `/docs`; пользователи, друзья, посты, лента |
+| chat (v1 API) | http://localhost:8100 | чат-сервис, Swagger UI `/docs`; при `--scale chat=N` — порты 8100-8102 |
+| coordinator | localhost:5432 | координатор Citus; `users/friends/posts`; `messages` — baseline для `DIALOGS_BACKEND=postgres` |
+| tarantool-1 | localhost:3301 | первый шард хранилища сообщений |
+| tarantool-2 | localhost:3302 | второй шард хранилища сообщений |
 | redis | localhost:6379 | кэш ленты |
 | rabbitmq | localhost:5672, UI http://localhost:15672 | брокер (social/social) |
 | ws (WebSocket) | ws://localhost:8001-8003/post/feed/posted | канал обновления ленты |
-| prometheus | http://localhost:9090 | метрики Citus, RabbitMQ, API, воркера и WS |
-| grafana | http://localhost:3000 (admin/admin) | дашборды «Citus cluster» и «Online feed» |
+| prometheus | http://localhost:9090 | метрики Citus, RabbitMQ, API, чата, воркера и WS |
+| grafana | http://localhost:3000 (admin/admin) | дашборды «Citus cluster», «Online feed» и «Chat service» |
+
+Внутри compose-сети чат-сервис доступен как `http://chat:8000`, узлы Tarantool — как
+`tarantool-1:3301` и `tarantool-2:3301`.
+
+`monitoring/prometheus.yml` смонтирован файлом. Если конфиг менялся, одного
+`docker compose up -d` недостаточно: контейнер сохраняет старый inode и продолжает
+работать со старым конфигом. После синхронизации пересоздайте Prometheus:
+
+```bash
+docker compose --profile monitoring up -d --force-recreate prometheus
+```
 
 Третий воркер для демонстрации решардинга поднимается профилем `scale`:
 
@@ -264,10 +278,12 @@ docker compose start rabbitmq
 вся логика диалога — в Lua: канонический ключ пары, запрет отправки самому себе, порядок
 и выборка. Процедуры: `dialog_send`, `dialog_list`, `dialog_import`, `dialog_count`,
 `dialog_has`. Python вызывает только их через коннектор, прямых запросов в space'ы нет.
-Tarantool входит в общий стек (порт `3301`), `app` стартует только после его healthcheck.
+Узлы Tarantool (`tarantool-1` :3301, `tarantool-2` :3302) входят в общий стек; сервис
+`chat` стартует только после их healthcheck.
 
 По умолчанию диалоги работают через Tarantool. Для сравнения оставлен прежний SQL-путь к
-Citus: перед перезапуском `app` задайте `DIALOGS_BACKEND=postgres` (команды ниже).
+Citus — переменная `DIALOGS_BACKEND` теперь у сервиса `chat` (команды ниже). Прямых
+обращений к Tarantool из `app` больше нет: старый API `/dialog/*` проксирует в `chat`.
 
 Проверки:
 
@@ -277,30 +293,43 @@ docker compose exec app python scripts/verify_dialogs.py
 
 # сохранность после рестарта: seed -> restart Tarantool -> check
 docker compose exec app python scripts/verify_dialogs.py --phase seed
-docker compose restart tarantool
+docker compose restart tarantool-1 tarantool-2
 docker compose exec app python scripts/verify_dialogs.py --phase check
 
 # 503 при остановленном хранилище
-docker compose stop tarantool
+docker compose stop tarantool-1 tarantool-2
 docker compose exec app python scripts/verify_dialogs.py --expect-503
-docker compose start tarantool
+docker compose start tarantool-1 tarantool-2
+
+# TAP-тесты Lua: 25 проверок на каждом узле. unset TT_* обязателен — иначе
+# образ уходит в режим cluster-config; hostname показывает узел.
+docker compose exec tarantool-1 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"
+docker compose exec tarantool-2 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"
 ```
 
-Перенос истории из Citus (идемпотентно):
-`docker compose exec app python scripts/migrate_dialogs.py`.
+Перенос истории из Citus (идемпотентно) выполняется в контейнере `chat`:
+
+```bash
+docker compose exec chat python scripts/migrate_dialogs.py
+```
+
+Запускать миграцию нужно до первого v1-трафика: скрипт рассчитан на пустой target.
+После появления сообщений в чате id, выданные узлами, могут пересечься с
+импортируемыми из Citus в том же диалоге; повторный запуск сам по себе безопасен
+(строки заменяются по id), но предусловие «пустой target» уже не выполнено.
 
 Замеры «до/после»: сначала baseline на Citus, затем Tarantool. Для честного сравнения
 хранилища должны быть пустыми (очистка — ниже).
 
 ```bash
-# baseline: SQL/Citus
-DIALOGS_BACKEND=postgres docker compose up -d app
+# baseline: SQL/Citus (бэкенд переключается у сервиса chat)
+DIALOGS_BACKEND=postgres docker compose up -d chat
 docker compose exec app python scripts/dialog_load.py --seconds 120 --pairs 4 --out scripts/data/load_pg.csv
 docker compose exec app python scripts/dialog_read_bench.py --messages 1000 --seconds 30 --threads 4 --out scripts/data/read_pg.json
 docker compose exec app python scripts/dialog_read_bench.py --messages 100 --seconds 20 --threads 4 --out scripts/data/read_pg_100.json
 
 # Tarantool (по умолчанию)
-docker compose up -d app
+docker compose up -d chat
 docker compose exec app python scripts/dialog_load.py --seconds 120 --pairs 4 --out scripts/data/load_tt.csv
 docker compose exec app python scripts/dialog_read_bench.py --messages 1000 --seconds 30 --threads 4 --out scripts/data/read_tt.json
 docker compose exec app python scripts/dialog_read_bench.py --messages 100 --seconds 20 --threads 4 --out scripts/data/read_tt_100.json
@@ -318,19 +347,168 @@ Tarantool — пересоздание volume.
 
 ```bash
 docker compose exec -T coordinator psql -U postgres -d social_network -c 'TRUNCATE messages;'
-docker compose stop tarantool
-docker compose rm -sf tarantool
-docker volume rm social_tarantool_data
-docker compose up -d tarantool
+docker compose stop tarantool-1 tarantool-2
+docker compose rm -sf tarantool-1 tarantool-2
+docker volume rm social_tarantool_data_1 social_tarantool_data_2
+docker compose up -d tarantool-1 tarantool-2
 ```
 
-`app` зависит от healthcheck Tarantool даже при `DIALOGS_BACKEND=postgres` — так устроен
-единый стенд. Сырые CSV/JSON замеров генерируются в `scripts/data/` (каталог в
-`.gitignore`); копия использованных в отчёте файлов лежит в `docs/reports/data/`.
+`chat` зависит от healthcheck обоих узлов Tarantool даже при
+`DIALOGS_BACKEND=postgres` — так устроен единый стенд. Сырые CSV/JSON замеров
+генерируются в `scripts/data/` (каталог в `.gitignore`); копия использованных в отчёте
+файлов лежит в `docs/reports/data/`.
 
-Дашборд `In-Memory dialogs` в Grafana показывает RPS и p95 по операциям и бэкенду.
+Дашборд `Chat service` в Grafana показывает RPS, p95 и ошибки по операциям и бэкенду.
 Методика, цифры и ограничения — в
 [отчёте](docs/reports/report_in_memory.md).
+
+## ДЗ «Разделение монолита на сервисы»
+
+Домен диалогов вынесен из монолита в отдельный сервис `chat` (FastAPI). Монолит
+остаётся владельцем пользователей, друзей, постов и ленты, а его старые эндпоинты
+`/dialog/*` работают как раньше и проксируют запросы в чат-сервис. Новые клиенты ходят
+напрямую в версионированный API v1; монолит в их запросах не участвует. Сообщения
+хранятся в двух узлах Tarantool: диалог целиком живёт на одном узле, узел выбирается
+по `md5(dialog_id) % 2`.
+
+| Сервис | Адрес (локально) | Назначение |
+| --- | --- | --- |
+| app | http://localhost:8000 | монолит: users/friends/posts/feed; старый API `/dialog/*` — фасад |
+| chat | http://localhost:8100 | чат-сервис, v1 API; Swagger UI `/docs` |
+| tarantool-1 | localhost:3301 | первый шард хранилища сообщений |
+| tarantool-2 | localhost:3302 | второй шард хранилища сообщений |
+
+Внутри compose: `http://chat:8000`, `tarantool-1:3301`, `tarantool-2:3301`.
+
+Запуск — как у основного стека:
+
+```bash
+docker compose up -d --build
+# вместе с Prometheus и Grafana
+docker compose --profile monitoring up -d --build
+```
+
+### API v1
+
+Авторизация — `Authorization: Bearer <jwt>` от `/login` монолита: чат-сервис проверяет
+тот же токен общим секретом `JWT_SECRET`. `user_id` в пути — собеседник; текущий
+пользователь берётся из claim `uid`.
+
+| Метод | Путь | Назначение |
+| --- | --- | --- |
+| POST | `/v1/dialogs/{user_id}/messages` | отправить `{"text": "..."}`; 201 — `{"id", "created_at"}` |
+| GET | `/v1/dialogs/{user_id}/messages?limit=50&before_id=<id>` | страница диалога от новых к старым |
+
+`limit` — 1..200, по умолчанию 50; `before_id` — строго меньший `id`; ответ —
+`{"messages": [{"id", "from", "to", "text", "created_at"}], "has_more": bool}`.
+Коды: 400 — себе, 401 — нет/битый токен, 404 — получатель не найден, 503 — хранилище
+недоступно. `id` уникален в пределах диалога (ключ — `(dialog_id, id)`), курсор всегда
+используется в URL конкретного диалога.
+
+```bash
+# 1. Регистрация и логин — в монолите: пользователями владеет app
+curl -s -X POST http://localhost:8000/user/register \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"alice","password":"testpass123","first_name":"Alice","last_name":"Chat","birth_date":"1990-01-01","gender":"female"}'
+
+TOKEN=$(curl -s -X POST http://localhost:8000/login \
+  -d 'username=alice&password=testpass123' | python -c \
+  "import sys, json; print(json.load(sys.stdin)['access_token'])")
+
+# 2. Отправка напрямую в чат-сервис; зарегистрируйте второго пользователя
+# и подставьте его id вместо 2
+curl -s -X POST http://localhost:8100/v1/dialogs/2/messages \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"text": "привет"}'
+# {"id": 1, "created_at": 1765220000.0}
+
+# 3. Страница диалога; следующая — с before_id последнего (самого старого) id
+curl -s "http://localhost:8100/v1/dialogs/2/messages?limit=50" \
+  -H "Authorization: Bearer $TOKEN"
+curl -s "http://localhost:8100/v1/dialogs/2/messages?limit=50&before_id=100" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
+### X-Request-Id
+
+Оба сервиса читают входящий `X-Request-Id` (или генерируют UUID), возвращают его в
+ответе и пишут в лог. Фасад передаёт тот же id в чат-сервис, поэтому в логах `app` и
+`chat` — одна цепочка:
+
+```bash
+curl -si -H "Authorization: Bearer $TOKEN" -H 'X-Request-Id: demo-12345' \
+  http://localhost:8000/dialog/2/list | grep -i x-request-id
+docker compose logs --no-log-prefix app chat | grep demo-12345
+```
+
+Обе строки лога будут содержать `request_id=demo-12345` (пути `/dialog/2/list` и
+`/v1/dialogs/2/messages`). Без входящего заголовка id генерируется и тоже возвращается
+в `X-Request-Id` ответа.
+
+### Старый API не изменился
+
+| Вызов | Ответ |
+| --- | --- |
+| `POST /dialog/{user_id}/send` | 200 `{"message": "Сообщение отправлено"}`; 400 — себе, 404 — нет получателя, 401/503 — как раньше |
+| `GET /dialog/{user_id}/list` | массив `{"from", "to", "text"}` хронологически; пустой диалог — `[]` |
+
+Фасад сам листает v1 страницами по 200 сообщений, реверсит порядок и убирает
+`id`/`created_at`, поэтому старый клиент не видит разницы. Сообщение, отправленное
+старым API, видно в v1, и наоборот.
+
+### Проверки
+
+```bash
+# весь набор (tarantool-бэкенд): 85 тестов
+docker compose exec -T app python -m pytest tests/ -v
+
+# сквозные сценарии: v1, пагинация, совместимость, X-Request-Id, шардирование
+docker compose exec -T app python scripts/verify_chat.py
+
+# TAP Lua: 25 проверок на каждом узле; unset TT_* обязателен для образа
+docker compose exec tarantool-1 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"
+docker compose exec tarantool-2 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"
+
+# 503 при остановленных узлах
+docker compose stop tarantool-1 tarantool-2
+docker compose exec -T app python scripts/verify_chat.py --expect-503
+docker compose start tarantool-1 tarantool-2
+```
+
+Проверка на прежнем SQL-бэкенде (7 тестов) и возврат:
+
+```bash
+DIALOGS_BACKEND=postgres docker compose up -d chat
+docker compose exec -T app python -m pytest tests/test_sharding.py tests/test_dialog_api.py -v
+docker compose up -d chat
+```
+
+### Масштабирование и нагрузка
+
+`chat` не хранит состояние: JWT проверяется локально, маршрут диалога вычисляется из
+`dialog_id`, поэтому реплики равноправны. Нагрузка — `scripts/chat_load.py` (send+list
+через v1, per-second CSV), запускается из контейнера `app` на внутренние имена реплик:
+
+```bash
+docker compose up -d --scale chat=2
+docker compose exec -T app python scripts/chat_load.py --seconds 30 --pairs 4 \
+  --base-url http://social-chat-1:8000 --out scripts/data/chat_1.csv
+docker compose exec -T app python scripts/chat_load.py --seconds 30 --pairs 4 \
+  --base-url http://social-chat-2:8000 --out scripts/data/chat_2.csv
+docker compose up -d --scale chat=1
+```
+
+CSV-колонки те же, что у `dialog_load.py`, — графики строятся теми же скриптами.
+Prometheus подхватывает реплики через DNS-дискавери job `chat`; дашборд Grafana —
+«Chat service».
+
+В стенде чат-сервис читает `users` из Citus лабораторными кредами `postgres/postgres`;
+для продакшена нужна отдельная read-only роль или сервис пользователей. Миграция
+истории из Citus (`migrate_dialogs.py`) должна выполняться до первого v1-трафика — см.
+раздел «Применение In-Memory СУБД».
+
+Методика, таблицы замеров, распределение по шардам и оговорки — в
+[отчёте](docs/reports/report_services.md).
 
 ## Тестирование через Postman
 
