@@ -38,6 +38,7 @@ def _parse_replica_urls(raw: str) -> tuple:
 REPLICA_URLS = _parse_replica_urls(os.getenv("REPLICA_URLS", "localhost:5433,localhost:5434"))
 
 _pool: ThreadedConnectionPool | None = None
+_pool_init_lock = threading.Lock() # защищает ленивую инициализацию мастер-пула
 # Пулы реплик: по одному ThreadedConnectionPool на реплику (у пула psycopg2
 # единые kwargs, поэтому несколько хостов = несколько пулов). Ленивая
 # инициализация — создаём при первом чтении, а не при импорте модуля.
@@ -59,14 +60,22 @@ class TaggedConnection(psycopg2.extensions.connection):
 
 def _get_pool() -> ThreadedConnectionPool:
     global _pool
+    # Быстрый путь без замка: после первой инициализации _pool только читается.
     if _pool is None:
-        _pool = ThreadedConnectionPool(
-            DB_POOL_MIN, DB_POOL_MAX,
-            host=DB_HOST, port=DB_PORT, dbname=DB_NAME,
-            user=DB_USER, password=DB_PASSWORD,
-            cursor_factory=psycopg2.extras.RealDictCursor,
-            connection_factory=TaggedConnection
-        )
+        # Double-checked locking: на холодном старте два потока могли
+        # одновременно увидеть _pool is None и создать два пула. Глобальным
+        # оставался один, а соединения из второго возвращались через
+        # put_db_connection в чужой пул -> PoolError "trying to put unkeyed
+        # connection". Вторая проверка под замком гарантирует один пул.
+        with _pool_init_lock:
+            if _pool is None:
+                _pool = ThreadedConnectionPool(
+                    DB_POOL_MIN, DB_POOL_MAX,
+                    host=DB_HOST, port=DB_PORT, dbname=DB_NAME,
+                    user=DB_USER, password=DB_PASSWORD,
+                    cursor_factory=psycopg2.extras.RealDictCursor,
+                    connection_factory=TaggedConnection
+                )
     return _pool
 
 
@@ -141,10 +150,13 @@ def get_db_connection(role: str = "master", timeout: float = 30.0):
 
 def put_db_connection(conn):
     """Вернуть соединение в пул-владелец. ВСЕГДА вызывать вместо conn.close()."""
-    owner = None
-    if getattr(conn, "_pool_role", "master") == "replica":
-        owner = getattr(conn, "_owner_pool", None)
+    # _owner_pool проставляется в get_db_connection для любой роли, поэтому
+    # возвращаем в него напрямую. Возврат master-соединения не в свой пул
+    # (например, во второй пул, созданный при гонке инициализации) давал
+    # PoolError "trying to put unkeyed connection".
+    owner = getattr(conn, "_owner_pool", None)
     if owner is not None:
         owner.putconn(conn)
     else:
+        # Старые/непомеченные соединения: владелец неизвестен, отдаём в мастер.
         _get_pool().putconn(conn)
