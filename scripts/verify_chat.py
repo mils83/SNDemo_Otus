@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Сквозная проверка чат-сервиса: v1, пагинация, совместимость, шардирование.
+"""Сквозная проверка чат-сервиса: v1, пагинация, совместимость (включая
+длинный старый list), X-Request-Id и шардирование.
 
     docker compose exec app python scripts/verify_chat.py
     docker compose stop tarantool-1 tarantool-2
@@ -206,6 +207,16 @@ def scenario_pagination() -> None:
     assert len(exact["messages"]) == 25 and exact["has_more"] is False, exact
     almost = _v1_page(v1_list(a["token"], b["id"], limit=24))
     assert len(almost["messages"]) == 24 and almost["has_more"] is True, almost
+
+    # Контрактные границы query-параметров v1.
+    one = _v1_page(v1_list(a["token"], b["id"], limit=1))
+    assert len(one["messages"]) == 1 and one["has_more"] is True, one
+    max_page = _v1_page(v1_list(a["token"], b["id"], limit=200))
+    assert len(max_page["messages"]) == 25 and max_page["has_more"] is False, max_page
+    assert v1_list(a["token"], b["id"], limit=201).status_code == 422, \
+        "limit=201 должен отклоняться (422)"
+    assert v1_list(a["token"], b["id"], before_id=0).status_code == 422, \
+        "before_id=0 должен отклоняться (422)"
     print("PASS scenario_pagination")
 
 
@@ -241,6 +252,31 @@ def scenario_compatibility() -> None:
     assert r.status_code == 200, r.text
     assert [m["text"] for m in r.json()] == ["старый-1", "новый-1"], r.json()
     print("PASS scenario_compatibility")
+
+
+def scenario_long_list() -> None:
+    """Старый list на длинном диалоге: 250 сообщений без потерь и дублей."""
+    a = register("vchat_long_a")
+    b = register("vchat_long_b")
+    texts = [f"long-{i:03d}" for i in range(1, 251)]
+    for text in texts:
+        r = v1_send(a["token"], b["id"], text)
+        assert r.status_code == 201, f"send {text}: {r.status_code} {r.text}"
+
+    # Старый клиент не знает про страницы: фасад сам собирает 200 + 50.
+    r = old_list(a["token"], b["id"])
+    assert r.status_code == 200, f"old list: {r.status_code} {r.text}"
+    data = r.json()
+    assert isinstance(data, list), f"старый list не массив: {data}"
+    assert len(data) == 250, f"старый list потерял сообщения: {len(data)}"
+    assert all(set(m) == {"from", "to", "text"} for m in data), \
+        f"лишние поля в старом list: {data[:1]}"
+    assert [m["text"] for m in data] == texts, \
+        "старый list не хронологичен или потерял сообщения"
+    assert len({m["text"] for m in data}) == 250, "в старом list есть дубли"
+    assert all(m["from"] == str(a["id"]) and m["to"] == str(b["id"])
+               for m in data), "неверные from/to в старом list"
+    print("PASS scenario_long_list: 250 сообщений")
 
 
 def scenario_request_id() -> None:
@@ -364,6 +400,7 @@ def main() -> None:
             scenario_v1()
             scenario_pagination()
             scenario_compatibility()
+            scenario_long_list()
             scenario_request_id()
             scenario_sharding()
     except Exception:

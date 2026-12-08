@@ -49,7 +49,11 @@ def get_current_user_id(token: str = Depends(oauth2_scheme)) -> int:
         raise credentials_exception
     uid = payload.get("uid")
     if uid is not None:
-        return int(uid)
+        try:
+            return int(uid)
+        except (TypeError, ValueError):
+            # Битый claim uid — та же 401, что и невалидный токен, а не 500.
+            raise credentials_exception
     username = payload.get("sub")
     if username is None:
         raise credentials_exception

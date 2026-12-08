@@ -178,6 +178,23 @@ def test_invalid_token_401():
     assert r.headers["www-authenticate"] == "Bearer"
 
 
+def test_invalid_uid_claim_401(fake_store):
+    """Кривой claim uid — 401, а не 500 от int()."""
+    token = create_access_token({"sub": "old-name", "uid": "broken"})
+
+    with TestClient(app) as real_auth:
+        r = real_auth.post(
+            "/v1/dialogs/2/messages",
+            json={"text": "привет"},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    assert r.status_code == 401
+    assert r.json() == {"detail": "Could not validate credentials"}
+    assert r.headers["www-authenticate"] == "Bearer"
+    assert fake_store.sent == []
+
+
 def test_valid_token_uid_used(fake_store, monkeypatch):
     """Claim uid — пользователь из токена, без запроса к users."""
     monkeypatch.setattr(chat_main, "_user_exists", lambda user_id: True)

@@ -158,10 +158,17 @@ def test_send_unavailable(monkeypatch):
 def test_list_tarantool_mapping(monkeypatch):
     monkeypatch.setenv("DIALOGS_BACKEND", "tarantool")
     monkeypatch.setattr(store, "NODES", ["n1:3301"])
+    # Числа намеренно строками: _tt_list обязан привести id к int,
+    # created_at — к float, как это делает _tt_send для ответа send.
     rows = [
-        {"id": 30, "from": "2", "to": "1", "text": "c", "created_at": 30},
-        {"id": 20, "from": "1", "to": "2", "text": "b", "created_at": 20},
-        {"id": 10, "from": "2", "to": "1", "text": "a", "created_at": 10},
+        {"id": "30", "from": "2", "to": "1", "text": "c", "created_at": 30},
+        {"id": "20", "from": "1", "to": "2", "text": "b", "created_at": 20},
+        {"id": "10", "from": "2", "to": "1", "text": "a", "created_at": 10},
+    ]
+    expected = [
+        {"id": 30, "from": "2", "to": "1", "text": "c", "created_at": 30.0},
+        {"id": 20, "from": "1", "to": "2", "text": "b", "created_at": 20.0},
+        {"id": 10, "from": "2", "to": "1", "text": "a", "created_at": 10.0},
     ]
     calls = []
 
@@ -172,7 +179,9 @@ def test_list_tarantool_mapping(monkeypatch):
     monkeypatch.setattr(store, "_tt_call", fake_call)
 
     page = store.list_messages(1, 2, limit=2)
-    assert page == {"messages": rows[:2], "has_more": True}
+    assert page == {"messages": expected[:2], "has_more": True}
+    assert type(page["messages"][0]["id"]) is int
+    assert type(page["messages"][0]["created_at"]) is float
     # UDF получает limit+1 строку: лишняя нужна для флага has_more.
     assert calls[0] == (store.shard_index("1:2"), "dialog_list",
                         (1, 2, 3, None))
@@ -181,7 +190,7 @@ def test_list_tarantool_mapping(monkeypatch):
     assert calls[1][2] == (1, 2, 3, 20)
 
     full = store.list_messages(1, 2, limit=5)
-    assert full == {"messages": rows, "has_more": False}
+    assert full == {"messages": expected, "has_more": False}
 
 
 def test_tt_call_database_error_is_500(monkeypatch):

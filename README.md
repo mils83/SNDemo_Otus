@@ -56,7 +56,39 @@ docker compose --profile scale --profile monitoring up -d
 
 Свежий volume инициализируется `init.sql` и `scripts/dialog_schema.sql` автоматически.
 Стек работает на PostgreSQL 17 (образ Citus 14.2). Для чистой инициализации Citus
-удалите только его volume (см. раздел «Обновление с прошлых стендов»).
+удалите только его volume (см. [раздел «Обновление с прошлых стендов»](#обновление-с-прошлых-стендов)).
+
+### Обновление с прошлых стендов
+
+Стек прошлой версии запускал одиночный сервис `tarantool` (контейнер
+`social_tarantool`, порт 3301). В новом compose порт 3301 публикует `tarantool-1`,
+поэтому оставшийся orphan-контейнер займёт порт и `up` упадёт с
+`Bind for 0.0.0.0:3301 failed`. Перед обновлением остановите и удалите контейнеры
+прошлого стека:
+
+```bash
+docker compose down --remove-orphans
+docker compose up -d --build --remove-orphans
+```
+
+Если удалять весь стек не хочется, достаточно убрать старый контейнер:
+`docker rm -f social_tarantool`.
+
+Данные одиночного узла в шардированный стек не мигрируются: старый volume
+`social_tarantool_data` можно удалить (`docker volume rm social_tarantool_data`),
+новые узлы создадут `tarantool_data_1`/`tarantool_data_2` с пустыми space'ами.
+
+При синхронизации файлов по scp на хосте может остаться старый дашборд
+`monitoring/grafana/dashboards/in-memory.json` (в репозитории он переименован в
+`chat-service.json`). Удалите или переименуйте его на хосте, иначе Grafana
+подхватит устаревший дашборд.
+
+После изменения `monitoring/prometheus.yml` пересоздайте Prometheus — контейнер
+держит старый inode файла:
+
+```bash
+docker compose --profile monitoring up -d --force-recreate prometheus
+```
 
 Кластер с двумя streaming-репликами — отдельный стенд:
 
@@ -303,8 +335,8 @@ docker compose start tarantool-1 tarantool-2
 
 # TAP-тесты Lua: 25 проверок на каждом узле. unset TT_* обязателен — иначе
 # образ уходит в режим cluster-config; hostname показывает узел.
-docker compose exec tarantool-1 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"
-docker compose exec tarantool-2 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"
+docker compose exec -T tarantool-1 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"
+docker compose exec -T tarantool-2 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"
 ```
 
 Перенос истории из Citus (идемпотентно) выполняется в контейнере `chat`:
@@ -313,10 +345,11 @@ docker compose exec tarantool-2 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostn
 docker compose exec chat python scripts/migrate_dialogs.py
 ```
 
-Запускать миграцию нужно до первого v1-трафика: скрипт рассчитан на пустой target.
+Запускать миграцию нужно до первого v1-трафика: скрипт проверяет, что все
+target-узлы пусты, и при непустом хранилище отказывается работать (exit code 1).
 После появления сообщений в чате id, выданные узлами, могут пересечься с
-импортируемыми из Citus в том же диалоге; повторный запуск сам по себе безопасен
-(строки заменяются по id), но предусловие «пустой target» уже не выполнено.
+импортируемыми из Citus в том же диалоге; осознанный повторный запуск возможен
+только с флагом `--allow-nonempty` (строки заменяются по id).
 
 Замеры «до/после»: сначала baseline на Citus, затем Tarantool. Для честного сравнения
 хранилища должны быть пустыми (очистка — ниже).
@@ -466,8 +499,8 @@ docker compose exec -T app python -m pytest tests/ -v
 docker compose exec -T app python scripts/verify_chat.py
 
 # TAP Lua: 25 проверок на каждом узле; unset TT_* обязателен для образа
-docker compose exec tarantool-1 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"
-docker compose exec tarantool-2 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"
+docker compose exec -T tarantool-1 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"
+docker compose exec -T tarantool-2 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; hostname; tarantool /opt/tarantool/dialog_test.lua"
 
 # 503 при остановленных узлах
 docker compose stop tarantool-1 tarantool-2

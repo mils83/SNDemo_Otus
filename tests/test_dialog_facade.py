@@ -138,14 +138,27 @@ def test_request_id_logged(client, fake_chat, fake_db, caplog):
     )
 
 
-def test_send_self_400(client, fake_chat, fake_db):
+def test_send_proxy_400_mapped(client, fake_chat, fake_db):
+    """400 от v1 (гонка/своя проверка чата) пробрасывается фасадом как есть."""
     fake_chat.send_result = (
         400, {"detail": "Нельзя отправить сообщение самому себе"})
+
+    r = client.post("/dialog/2/send", json={"text": "самому себе"}, headers=AUTH)
+
+    assert r.status_code == 400
+    assert r.json() == {"detail": "Нельзя отправить сообщение самому себе"}
+    assert fake_chat.sent == [(2, "самому себе", "Bearer old-token")]
+
+
+def test_send_self_400_before_proxy_when_chat_down(client, fake_chat, fake_db):
+    """Self-send отдаёт старый 400 до прокси даже при недоступном чате."""
+    fake_chat.send_error = ChatUnavailable("chat down")
 
     r = client.post("/dialog/1/send", json={"text": "самому себе"}, headers=AUTH)
 
     assert r.status_code == 400
     assert r.json() == {"detail": "Нельзя отправить сообщение самому себе"}
+    assert fake_chat.sent == []
 
 
 def test_send_unavailable_503(client, fake_chat, fake_db):

@@ -3,7 +3,7 @@
 
     docker compose exec app python scripts/verify_dialogs.py
     docker compose exec app python scripts/verify_dialogs.py --phase seed
-    docker compose restart tarantool
+    docker compose restart tarantool-1 tarantool-2
     docker compose exec app python scripts/verify_dialogs.py --phase check
 
 `--expect-503` проверяет поведение при остановленном Tarantool.

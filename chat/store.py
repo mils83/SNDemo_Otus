@@ -254,7 +254,14 @@ def _tt_send(sender_id: int, recipient_id: int, text: str) -> dict:
 
 def list_messages(a: int, b: int, limit: int = 50,
                   before_id: int | None = None) -> dict:
-    """Страница диалога newest-first: {"messages": [...], "has_more": bool}."""
+    """Страница диалога newest-first: {"messages": [...], "has_more": bool}.
+
+    Tarantool-ветка — курсорная выборка через REQ-скан индекса от новых плюс
+    фильтр id < before_id: глубокая страница стоит O(offset), а полный старый
+    list (фасад листает все страницы) — O(n^2) по сообщениям диалога. Seek
+    невозможен без схемных изменений: в memtx нет descending-индекса по
+    (dialog_id, id); продакшн-путь — такой индекс или vshard.
+    """
     bk = backend()
     with DIALOG_LATENCY.labels(op="list", backend=bk).time():
         try:
@@ -275,8 +282,15 @@ def _tt_list(a: int, b: int, limit: int, before_id) -> dict:
                     (a, b, limit + 1, before_id))
     rows = data[0] if isinstance(data, (list, tuple)) and data else []
     rows = rows or []
-    return {"messages": list(rows[:limit]),
-            "has_more": len(rows) > limit}
+    # Нормализуем типы как в _tt_send: UDF возвращает числа, но контракт v1
+    # фиксирует id как int, created_at как float.
+    messages = []
+    for row in rows[:limit]:
+        message = dict(row)
+        message["id"] = int(message["id"])
+        message["created_at"] = float(message["created_at"])
+        messages.append(message)
+    return {"messages": messages, "has_more": len(rows) > limit}
 
 
 def call_on_node(node_index: int, name: str, args: tuple) -> dict:

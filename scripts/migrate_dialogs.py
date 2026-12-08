@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """Перенос истории диалогов из Citus (messages) в шардированный Tarantool.
 
-    docker compose exec chat python scripts/migrate_dialogs.py [--batch N] [--limit N]
+    docker compose exec chat python scripts/migrate_dialogs.py \
+        [--batch N] [--limit N] [--allow-nonempty]
 
 Запуск — в контейнере chat: там есть TARANTOOL_NODES и доступ к Citus.
 Читает распределённую messages с координатора батчами по id, раскладывает
@@ -9,7 +10,11 @@
 recipient))` и импортирует через UDF `dialog_import` на этом узле. После
 импорта проверяет каждый id через `dialog_has` на ожидаемом узле и сверяет
 `dialog_count` по узлам; выбранный диалог целиком сверяет через `dialog_list`.
-Повторный запуск безопасен: строки заменяются по id, sequence не уменьшается.
+
+Перед импортом проверяет, что все target-узлы пусты. Непустой target — отказ
+с exit code 1: id, выданные чатом, могут пересечься с импортируемыми из Citus.
+Повторный импорт поверх данных разрешает только явный `--allow-nonempty`;
+строки при этом заменяются по id, sequence не уменьшается.
 """
 import argparse
 import os
@@ -91,6 +96,9 @@ def main() -> None:
     parser.add_argument("--batch", type=int, default=1000)
     parser.add_argument("--limit", type=int, default=None,
                         help="перенести не более N сообщений (для проверки)")
+    parser.add_argument("--allow-nonempty", action="store_true",
+                        help="разрешить импорт в непустой target "
+                             "(осознанный повторный прогон)")
     args = parser.parse_args()
     if args.batch < 1:
         raise SystemExit("--batch должен быть >= 1")
@@ -98,6 +106,13 @@ def main() -> None:
     print(f"узлы: {store.NODES}")
     before = [node_count(i) for i in range(len(store.NODES))]
     print(f"до переноса сообщений по узлам: {before}")
+    if any(before) and not args.allow_nonempty:
+        raise SystemExit(
+            f"target не пуст: сообщений по узлам {before}; миграция рассчитана "
+            "на пустое хранилище, иначе id из Citus могут пересечься с "
+            "выданными чатом. Для осознанного повторного импорта передайте "
+            "--allow-nonempty."
+        )
 
     conn = get_db_connection()
     cursor = conn.cursor()

@@ -494,6 +494,12 @@ def dialog_send(
     finally:
         cursor.close()
         put_db_connection(conn)
+    # Старый контракт важнее порядка прокси: self-send — 400 ещё до чата,
+    # даже если хранилище недоступно (иначе клиент получил бы 503).
+    if user_id == current_user_id:
+        DIALOG_PROXY_REQUESTS.labels(op="send", status="self").inc()
+        raise HTTPException(
+            status_code=400, detail="Нельзя отправить сообщение самому себе")
     auth_header = request.headers.get("authorization", "")
     started = time.perf_counter()
     try:

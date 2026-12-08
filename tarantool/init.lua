@@ -58,6 +58,13 @@ end
 -- пагинация: before_id отсекает уже выданное (id >= before_id), а чтение
 -- limit + 1 строки позволяет клиенту вычислить has_more. Без limit
 -- возвращается весь диалог.
+--
+-- Ограничение стенда: это REQ-скан индекса dialog от новых плюс фильтр
+-- row.id < before_id. Глубокая страница стоит O(offset), а полный старый
+-- list (фасад собирает его страницами) — O(n^2) по сообщениям диалога.
+-- Seek по before_id без схемных изменений невозможен: в memtx один
+-- REQ-индекс (dialog_id, id), descending-индекса нет. Продакшн-путь —
+-- отдельный descending index по (dialog_id, id) или vshard.
 local function dialog_list(a, b, limit, before_id)
     local result = {}
     local max_rows = limit and (limit + 1) or nil
