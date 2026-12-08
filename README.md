@@ -13,8 +13,7 @@
 ### Стек в Docker
 
 Команды выполняются из корня проекта. Основной стек — Citus (координатор и два
-воркера), Redis, RabbitMQ, API, воркер ленты и WebSocket-сервис. Prometheus и Grafana
-подключаются профилем `monitoring`:
+воркера), Redis и API. Prometheus и Grafana подключаются профилем `monitoring`:
 
 ```bash
 # без мониторинга
@@ -29,10 +28,8 @@ docker compose --profile monitoring up -d --build
 | app (REST API) | http://localhost:8000 | FastAPI, Swagger UI `/docs` |
 | coordinator | localhost:5432 | координатор Citus; здесь `users/friends/posts`, `messages` распределена |
 | redis | localhost:6379 | кэш ленты |
-| rabbitmq | localhost:5672, UI http://localhost:15672 | брокер (social/social) |
-| ws (WebSocket) | ws://localhost:8001-8003/post/feed/posted | канал обновления ленты |
-| prometheus | http://localhost:9090 | метрики Citus, RabbitMQ, API, воркера и WS |
-| grafana | http://localhost:3000 (admin/admin) | дашборды «Citus cluster» и «Online feed» |
+| prometheus | http://localhost:9090 | метрики Citus и API |
+| grafana | http://localhost:3000 (admin/admin) | дашборд «Citus cluster» |
 
 Третий воркер для демонстрации решардинга поднимается профилем `scale`:
 
@@ -185,79 +182,6 @@ docker compose exec app \
 SCRAM и секреты. У всех узлов включён `wal_level=logical` — обязательное условие
 онлайн-переноса шардов rebalancer'ом.
 
-## ДЗ «Онлайн-обновление ленты» (WebSocket + RabbitMQ)
-
-Пост больше не рассылается по лентам в обработчике запроса. `POST /post/create` сохраняет
-его в PostgreSQL и публикует событие в RabbitMQ; отдельный воркер материализует ленты
-друзей, а отдельный WebSocket-сервис доставляет уведомления подписчикам канала
-`/post/feed/posted`. Формат сообщения — по `asyncapi.json` Otus:
-`{postId, postText, author_user_id}`, авторизация — Bearer JWT от `/login`.
-
-Событие получают только друзья автора: topic-обменник `ws.events`, routing key
-`post.<user_id>`, отдельная очередь на каждое соединение. Если у автора больше 500 друзей,
-fan-out режется на чанки по 100 и разбирается несколькими воркерами параллельно. Когда
-RabbitMQ недоступен, API переходит на прежний синхронный fan-out, а не отвечает ошибкой.
-
-```bash
-# масштабирование WS-сервиса и воркеров
-docker compose up -d --scale ws=3 --scale worker=4
-```
-
-При подключении к WebSocket передайте токен в заголовке handshake:
-
-```
-Authorization: Bearer <access_token>
-```
-
-Скрипты запускаются внутри контейнера `app`; их дефолты рассчитаны на имена сервисов
-compose (`API_URL=http://localhost:8000`, `WS_URL=ws://ws:8000/post/feed/posted`). Вне
-Docker задайте их явно: `API_URL=http://localhost:8000` и
-`WS_URL=ws://localhost:8001/post/feed/posted`.
-
-```bash
-# сквозная проверка доставки: B/C получают событие, D — нет; две вкладки;
-# offline-клиент; невалидный токен
-docker compose exec app python scripts/verify_ws.py
-
-# проверка ленты с учётом отложенного fan-out и «поздних» событий (15 сценариев)
-docker compose exec app python scripts/verify_feed.py
-
-# замер chunked fan-out селебрити: прогон на 1 и на 4 воркерах
-docker compose up -d --scale worker=1 worker
-docker compose exec app python scripts/lady_gaga_fanout.py --friends 30000 --worker-replicas 1 --out scripts/data/lady_gaga_1.json
-docker compose up -d --scale worker=4 worker
-docker compose exec app python scripts/lady_gaga_fanout.py --friends 30000 --worker-replicas 4 --out scripts/data/lady_gaga_4.json
-
-# замер масштабируемости WS (внутри compose-сети имена реплик social-ws-1..N)
-docker compose up -d --scale ws=1 ws
-docker compose exec app python scripts/ws_load.py --targets social-ws-1:8000 --clients 300 --posts 3 --out scripts/data/ws_1.json
-docker compose up -d --scale ws=3 ws
-docker compose exec app python scripts/ws_load.py --targets social-ws-1:8000,social-ws-2:8000,social-ws-3:8000 --clients 300 --posts 3 --out scripts/data/ws_3.json
-
-# графики замеров (PNG в scripts/data/img/, потом перенести в docs/reports/img/)
-docker compose exec app python scripts/plot_online_feed.py \
-  --lady-json-1 scripts/data/lady_gaga_1.json --lady-json-4 scripts/data/lady_gaga_4.json \
-  --ws-json-1 scripts/data/ws_1.json --ws-json-3 scripts/data/ws_3.json \
-  --outdir scripts/data/img/
-```
-
-Проверка fallback: остановите брокер, запустите `verify_ws.py --expect-fallback`, затем
-верните брокер. Пост создаётся, лента обновляется синхронно.
-
-```bash
-docker compose stop rabbitmq
-docker compose exec app python scripts/verify_ws.py --expect-fallback
-docker compose start rabbitmq
-```
-
-Лабораторные упрощения, как и в прошлых ДЗ: креды RabbitMQ `social/social` и Grafana
-`admin/admin` заданы в compose. Если после первого запуска на новом хосте Grafana пишет
-`permission denied` при чтении провижининга, выдайте доступ к каталогам:
-`chmod -R a+rX monitoring`.
-
-Отчёт с замерами, графиками и описанием масштабирования RabbitMQ:
-[docs/reports/report_online_feed.md](docs/reports/report_online_feed.md).
-
 ## Совместимость со старыми инструкциями
 
 - `docker-compose.citus.yml` — заглушка с `include: docker-compose.yml`. Команды
@@ -291,7 +215,7 @@ docker rm -f social_citus_coordinator social_citus_worker1 social_citus_worker2 
 ```
 
 `docker compose down -v` для текущего проекта удаляет **все** его volume, включая
-`social_rabbitmq_data`, `social_prometheus_data` и `social_grafana_data`. Если нужно
+`social_prometheus_data` и `social_grafana_data`. Если нужно
 сбросить только Citus:
 
 ```bash
