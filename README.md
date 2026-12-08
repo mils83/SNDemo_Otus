@@ -13,8 +13,7 @@
 ### Стек в Docker
 
 Команды выполняются из корня проекта. Основной стек — Citus (координатор и два
-воркера), Redis, RabbitMQ, API, воркер ленты и WebSocket-сервис. Prometheus и Grafana
-подключаются профилем `monitoring`:
+воркера), Redis и API. Prometheus и Grafana подключаются профилем `monitoring`:
 
 ```bash
 # без мониторинга
@@ -29,10 +28,8 @@ docker compose --profile monitoring up -d --build
 | app (REST API) | http://localhost:8000 | FastAPI, Swagger UI `/docs` |
 | coordinator | localhost:5432 | координатор Citus; здесь `users/friends/posts`, `messages` распределена |
 | redis | localhost:6379 | кэш ленты |
-| rabbitmq | localhost:5672, UI http://localhost:15672 | брокер (social/social) |
-| ws (WebSocket) | ws://localhost:8001-8003/post/feed/posted | канал обновления ленты |
-| prometheus | http://localhost:9090 | метрики Citus, RabbitMQ, API, воркера и WS |
-| grafana | http://localhost:3000 (admin/admin) | дашборды «Citus cluster» и «Online feed» |
+| prometheus | http://localhost:9090 | метрики Citus и API |
+| grafana | http://localhost:3000 (admin/admin) | дашборд «Citus cluster» |
 
 Третий воркер для демонстрации решардинга поднимается профилем `scale`:
 
