@@ -1,0 +1,11 @@
+{
+  "backend": "postgres",
+  "messages": 1000,
+  "seconds": 30.0,
+  "threads": 4,
+  "requests": 3315,
+  "rps": 110.5,
+  "p50_ms": 36.27,
+  "p95_ms": 51.07,
+  "errors": 0
+}

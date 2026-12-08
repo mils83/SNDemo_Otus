@@ -11,7 +11,7 @@ from database import get_db_connection, put_db_connection, _POOL_STATS
 from auth import get_password_hash, verify_password, create_access_token, SECRET_KEY, ALGORITHM
 import feed_cache
 import mq
-import dialogs
+import dialog_store
 
 
 app = FastAPI(title="Social Network Skeleton")
@@ -469,8 +469,6 @@ def dialog_send(
     current_user_id: int = Depends(get_current_user_id),
 ):
     """Отправка сообщения пользователю user_id в диалог пары (текущий, user_id)."""
-    if user_id == current_user_id:
-        raise HTTPException(status_code=400, detail="Нельзя отправить сообщение самому себе")
     conn = get_db_connection()
     cursor = conn.cursor()
     try:
@@ -479,20 +477,17 @@ def dialog_send(
         cursor.execute("SELECT id FROM users WHERE id = %s", (user_id,))
         if not cursor.fetchone():
             raise HTTPException(status_code=404, detail="User not found")
-        cursor.execute(
-            "INSERT INTO messages (dialog_id, sender_id, recipient_id, text) "
-            "VALUES (%s, %s, %s, %s)",
-            (dialogs.dialog_id(current_user_id, user_id), current_user_id, user_id, body.text),
-        )
-        conn.commit()
-    except Exception:
-        # 404/ошибка вставки: не возвращаем в пул соединение с открытой
-        # транзакцией (иначе следующий запрос увидит её состояние).
-        conn.rollback()
-        raise
     finally:
         cursor.close()
         put_db_connection(conn)
+    try:
+        outcome = dialog_store.send(current_user_id, user_id, body.text)
+    except dialog_store.BackendUnavailable:
+        raise HTTPException(status_code=503, detail="Dialog storage unavailable")
+    if outcome == "self":
+        raise HTTPException(status_code=400, detail="Нельзя отправить сообщение самому себе")
+    if outcome != "ok":
+        raise HTTPException(status_code=500, detail="Dialog storage error")
     return {"message": "Сообщение отправлено"}
 
 
@@ -505,20 +500,13 @@ def dialog_list(user_id: int, current_user_id: int = Depends(get_current_user_id
         cursor.execute("SELECT id FROM users WHERE id = %s", (user_id,))
         if not cursor.fetchone():
             raise HTTPException(status_code=404, detail="User not found")
-        cursor.execute(
-            "SELECT sender_id, recipient_id, text FROM messages "
-            "WHERE dialog_id = %s ORDER BY id",
-            (dialogs.dialog_id(current_user_id, user_id),),
-        )
-        rows = cursor.fetchall()
-    except Exception:
-        conn.rollback()
-        raise
     finally:
         cursor.close()
         put_db_connection(conn)
-    # UserId в спеке Otus — строка.
-    return [{"from": str(r['sender_id']), "to": str(r['recipient_id']), "text": r['text']} for r in rows]
+    try:
+        return dialog_store.list_messages(current_user_id, user_id)
+    except dialog_store.BackendUnavailable:
+        raise HTTPException(status_code=503, detail="Dialog storage unavailable")
 
 
 if __name__ == "__main__":
