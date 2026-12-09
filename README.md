@@ -45,8 +45,11 @@ docker compose --profile monitoring up -d --build
 `tarantool-1:3301` и `tarantool-2:3301`.
 
 Внешний вход в API — только `http://localhost:8080` (nginx); `app` портов не
-публикует. В примерах прошлых разделов ниже адрес `http://localhost:8000` —
-исторический: в текущем стеке вместо него используйте `http://localhost:8080`.
+публикует. Внутри контейнера `app` приложение по-прежнему слушает
+`localhost:8000` (это сам app), поэтому `docker compose exec app ...`, тесты и
+скрипты, запускаемые внутри контейнера, используют 8000. Адрес
+`http://localhost:8000` в примерах прошлых разделов — исторический (когда app
+публиковал порт); снаружи вместо него используйте `http://localhost:8080`.
 
 `monitoring/prometheus.yml` смонтирован файлом. Если конфиг менялся, одного
 `docker compose up -d` недостаточно: контейнер сохраняет старый inode и продолжает
@@ -149,7 +152,7 @@ docker compose exec app python scripts/rebuild_feeds.py [--user-id N]
 docker compose exec app python scripts/measure_feed.py --requests 200
 ```
 
-Эндпоинты (Bearer JWT, Swagger UI: `http://localhost:8000/docs`):
+Эндпоинты (Bearer JWT, Swagger UI: `http://localhost:8080/docs`):
 
 - `PUT /friend/add/{user_id}` (алиас `/friend/set/{user_id}`)
 - `PUT /friend/delete/{user_id}`
@@ -190,7 +193,7 @@ Redis работает без persistence: после рестарта конт�
 docker compose exec -T coordinator psql -U postgres -d social_network < scripts/dialog_schema.sql
 ```
 
-Эндпоинты (Bearer JWT; Swagger UI: `http://localhost:8000/docs`):
+Эндпоинты (Bearer JWT; Swagger UI: `http://localhost:8080/docs`):
 
 - `POST /dialog/{user_id}/send`, body `{"text": "..."}` — отправить сообщение; 400 — самому
   себе, 404 — получатель не найден.
@@ -263,10 +266,10 @@ docker compose up -d --scale ws=3 --scale worker=4
 Authorization: Bearer <access_token>
 ```
 
-Скрипты запускаются внутри контейнера `app`; их дефолты рассчитаны на имена сервисов
-compose (`API_URL=http://localhost:8000`, `WS_URL=ws://ws:8000/post/feed/posted`). Вне
-Docker задайте их явно: `API_URL=http://localhost:8000` и
-`WS_URL=ws://localhost:8001/post/feed/posted`.
+Скрипты запускаются внутри контейнера `app`; их дефолты рассчитаны на это
+окружение: `API_URL=http://localhost:8000` — сам app, `WS_URL=ws://ws:8000/post/feed/posted` —
+сервис `ws` в compose-сети. При запуске вне Docker задайте адреса явно:
+`API_URL=http://localhost:8000` и `WS_URL=ws://localhost:8001/post/feed/posted`.
 
 ```bash
 # сквозная проверка доставки: B/C получают событие, D — нет; две вкладки;
@@ -414,7 +417,7 @@ docker compose up -d tarantool-1 tarantool-2
 
 | Сервис | Адрес (локально) | Назначение |
 | --- | --- | --- |
-| app | http://localhost:8000 | монолит: users/friends/posts/feed; старый API `/dialog/*` — фасад |
+| app | http://localhost:8080 (через nginx); внутри сети `app:8000` | монолит: users/friends/posts/feed; старый API `/dialog/*` — фасад |
 | chat | http://localhost:8100 | чат-сервис, v1 API; Swagger UI `/docs` |
 | tarantool-1 | localhost:3301 | первый шард хранилища сообщений |
 | tarantool-2 | localhost:3302 | второй шард хранилища сообщений |
@@ -448,11 +451,11 @@ docker compose --profile monitoring up -d --build
 
 ```bash
 # 1. Регистрация и логин — в монолите: пользователями владеет app
-curl -s -X POST http://localhost:8000/user/register \
+curl -s -X POST http://localhost:8080/user/register \
   -H 'Content-Type: application/json' \
   -d '{"username":"alice","password":"testpass123","first_name":"Alice","last_name":"Chat","birth_date":"1990-01-01","gender":"female"}'
 
-TOKEN=$(curl -s -X POST http://localhost:8000/login \
+TOKEN=$(curl -s -X POST http://localhost:8080/login \
   -d 'username=alice&password=testpass123' | python -c \
   "import sys, json; print(json.load(sys.stdin)['access_token'])")
 
@@ -478,7 +481,7 @@ curl -s "http://localhost:8100/v1/dialogs/2/messages?limit=50&before_id=100" \
 
 ```bash
 curl -si -H "Authorization: Bearer $TOKEN" -H 'X-Request-Id: demo-12345' \
-  http://localhost:8000/dialog/2/list | grep -i x-request-id
+  http://localhost:8080/dialog/2/list | grep -i x-request-id
 docker compose logs --no-log-prefix app chat | grep demo-12345
 ```
 
@@ -576,7 +579,7 @@ Prometheus подхватывает реплики через DNS-дискаве
 отдельно не проверялся — проверен только существующий volume):
 
 ```bash
-docker compose up -d --build
+docker compose up -d --build --remove-orphans
 ```
 
 Если volume координатора уже существовал до этого ДЗ, init-скрипты на нём не
@@ -594,8 +597,9 @@ docker compose exec -T coordinator psql -U postgres -d social_network \
 docker compose exec -T coordinator sh -c \
   'echo "host replication replicator 0.0.0.0/0 trust" >> /var/lib/postgresql/data/pg_hba.conf && psql -U postgres -d social_network -c "SELECT pg_reload_conf();"'
 
-# после setup (или сразу на свежем volume)
-docker compose up -d --build
+# после setup (или сразу на свежем volume); --remove-orphans — при
+# обновлении существующего стенда, чтобы убрать контейнеры прошлой версии
+docker compose up -d --build --remove-orphans
 ```
 
 Три инстанса приложения:
@@ -607,6 +611,11 @@ docker compose up -d --scale app=3 app
 `app` не публикует порты, поэтому масштабирование не конфликтует за `8000`;
 Nginx видит новые инстансы через `resolver 127.0.0.11` и `server app:8000 resolve`
 — рестарт Nginx не нужен.
+
+Бюджет соединений с БД: у `app` выставлен `DB_POOL_MAX=8` на пул (мастер и
+реплики — два пула). Три инстанса дают 2 × 8 × 3 = 48 соединений, вместе с
+chat/worker — около 88 при `max_connections=100`. Без лимита дефолт 20 на пул
+даёт 120 только от `app` и переполняет PostgreSQL.
 
 ### Проверки
 
@@ -643,10 +652,11 @@ docker compose exec -T --index 1 app python -m pytest tests/ -v
 ### Эксперимент
 
 Нагрузка идёт через Nginx; за 90 секунд 8 потоков шлют смесь `GET /user/get`,
-`GET /user/search`, `POST /perf/write` и изредка `POST /user/register`. Клиент
-повторяет GET и диагностическую запись `/perf/write`, а также
-`POST /user/register` при сетевой ошибке или 5xx до `--retries` раз; ответ
-400 «already registered» считается успехом — запись уже прошла.
+`GET /user/search`, `POST /perf/write` и каждый ~50-й запрос — `POST /login`
+одной из подготовленных учёток (form-data). Клиент повторяет GET, `/login` и
+диагностическую запись `/perf/write` до `--retries` раз; при подготовке учёток
+повторяется и `POST /user/register`, а ответ 400 «already registered»
+считается успехом — запись уже прошла.
 `errors_raw` — сбои до повторов, `errors` — после (exit code 0 только при
 `errors == 0`). Повтор `/perf/write` — at-least-once, дубли строк `write_test`
 допустимы.
@@ -672,13 +682,19 @@ PID-namespace игнорируется.
 Логи переключений и итоги:
 
 ```bash
+# HAProxy пишет событие дважды: raw-строкой и через WARNING (syslog)
 docker compose logs haproxy | grep -E 'is (DOWN|UP)'
-docker compose logs nginx | grep -E 'ust='
+# только композитные строки (внутренние ретраи Nginx), не все запросы
+docker compose logs nginx | grep -E 'ust="[^"]+, '
 docker compose exec -T coordinator psql -U postgres -d social_network \
   -c "SELECT count(*), max(id) FROM write_test;"
 ```
 
 Вернуть штатный масштаб: `docker compose up -d --scale app=1 app`.
+
+Лабораторные упрощения: HAProxy 2.9 уже EOL (в проде — LTS-ветка), stats
+`:8404` открыт без авторизации, а `X-Upstream` раскрывает внутренние адреса
+инстансов. В проде stats закрывают auth/сетью, заголовок убирают.
 
 ## Тестирование через Postman
 

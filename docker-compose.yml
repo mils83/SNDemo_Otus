@@ -298,6 +298,10 @@ services:
       DB_NAME: social_network
       DB_USER: postgres
       DB_PASSWORD: postgres
+      # Бюджет соединений: 2 пула (master+replica) × 8 × 3 инстанса app = 48,
+      # плюс chat/worker ≈ 88 < max_connections=100. Без лимита дефолт 20
+      # на пул даёт 120 только от app и переполняет PostgreSQL.
+      DB_POOL_MAX: 8
       REPLICA_URLS: "haproxy:5433"
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: amqp://social:social@rabbitmq:5672/

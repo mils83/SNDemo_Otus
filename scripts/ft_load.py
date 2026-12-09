@@ -2,17 +2,19 @@
 
 Регистрирует 20 пользователей (ftload_<uuid4>) и потоками гоняет смесь
 GET /user/get/{id}, GET /user/search и POST /perf/write; каждый ~50-й
-запрос потока — POST /user/register. Nginx добавляет в ответ X-Upstream
-с адресами инстансов app, обслуживших запрос (через запятую при ретрае),
-поэтому сводка содержит распределение по этим адресам.
+запрос потока — POST /login одной из подготовленных учёток (form-data).
+Nginx добавляет в ответ X-Upstream с адресами инстансов app, обслуживших
+запрос (через запятую при ретрае), поэтому сводка содержит распределение
+по этим адресам.
 
-Повторяются GET и диагностическая запись POST /perf/write: до --retries
-попыток с паузой 0.05 с. Повтор записи — at-least-once: если ответ потерян
-после вставки, в write_test появится дубль строки, это безвредно.
-Регистрация тоже повторяется при сетевой ошибке или HTTP 5xx, а 400
-«already registered» считается успехом (запись уже прошла, например после
-таймаута или 500). errors_raw — один раз на логический запрос (сбой до
-успеха), errors — только запросы, не удавшиеся после всех повторов.
+Повторяются GET, диагностическая запись POST /perf/write и /login: до
+--retries попыток с паузой 0.05 с. Повтор записи — at-least-once: если
+ответ потерян после вставки, в write_test появится дубль строки, это
+безвредно. Подготовка учёток повторяет регистрацию при сетевой ошибке или
+HTTP 5xx, а 400 «already registered» считается успехом (запись уже
+прошла, например после таймаута или 500). errors_raw — один раз на
+логический запрос (сбой до успеха), errors — только запросы, не удавшиеся
+после всех повторов.
 
 CSV: ts,rps,p50_ms,p95_ms,errors_raw,errors (окна по секундам, как в
 scripts/dialog_load.py; p50/p95 — по успешным запросам).
@@ -41,7 +43,7 @@ PASSWORD = "ftloadpass123"
 FIRST_NAME = "Нагрузка"
 LAST_NAME = "Тестова"
 PREPARE_USERS = 20
-REGISTER_EVERY = 50
+LOGIN_EVERY = 50
 RETRY_PAUSE = 0.05
 DEFAULT_OUT = "scripts/data/ft_load.csv"
 
@@ -145,6 +147,25 @@ def _get(client: httpx.Client, url: str, params: dict | None,
     return False, upstreams, True
 
 
+def _login(client: httpx.Client, username: str, retries: int) -> tuple:
+    """POST /login (form-data) с повторами; читающий запрос, повтор безопасен."""
+    upstreams = []
+    for attempt in range(retries + 1):
+        try:
+            r = client.post("/login",
+                            data={"username": username, "password": PASSWORD})
+        except httpx.HTTPError:
+            ok = False
+        else:
+            _add_upstreams(upstreams, r)
+            ok = r.status_code == 200
+        if ok:
+            return True, upstreams, attempt > 0
+        if attempt < retries:
+            time.sleep(RETRY_PAUSE)
+    return False, upstreams, True
+
+
 def _write(client: httpx.Client, thread_no: int, n: int,
            retries: int) -> tuple:
     """POST /perf/write с at-least-once повторами.
@@ -191,6 +212,7 @@ def _prepare_users(base_url: str, retries: int) -> list:
                 raise RuntimeError(f"не удалось определить id для {username}")
             users.append({
                 "id": uid,
+                "username": username,
                 "token": token,
                 "first_name": FIRST_NAME,
                 "last_name": LAST_NAME,
@@ -232,10 +254,11 @@ def run_load(base_url: str = BASE_URL, seconds: int = 60, threads: int = 8,
             while not stop.is_set():
                 n += 1
                 t0 = time.perf_counter()
-                if n % REGISTER_EVERY == 0:
-                    # Изредка проверяем и путь записи через Nginx.
-                    username = f"ftload_{uuid4().hex}"
-                    ok, _, ups, raw = _register(client, username, retries)
+                if n % LOGIN_EVERY == 0:
+                    # Редкий логин через Nginx: проверяем и путь /login
+                    # (подготовленной учёткой, обычный form-data).
+                    ok, ups, raw = _login(
+                        client, rnd.choice(users)["username"], retries)
                 else:
                     target = rnd.choice(users)
                     kind = ops[(n - 1) % len(ops)]

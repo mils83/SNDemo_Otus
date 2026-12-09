@@ -164,3 +164,23 @@ git commit -m "feat: генератор нагрузки через Nginx с п�
 git add docs/reports/report_fault_tolerance.md README.md
 git commit -m "docs: отчёт и README по отказоустойчивости"
 ```
+
+## Уточнения после выполнения (rulings)
+
+Исходные шаги выше не переписываются; фактические решения по итогам выполнения:
+
+- `app` не публикует порты: единственный внешний вход — nginx `:8080`; внутри
+  compose-сети app доступен как `app:8000`.
+- Nginx: `resolver 127.0.0.11`, `server app:8000 resolve`, `zone` для
+  динамической группы; версия образа зафиксирована `nginx:1.27.5-alpine`
+  (директива `resolve` требует 1.27.3+).
+- HAProxy: `timeout connect 500ms`, `retries 3`, `option redispatch`,
+  `inter 500ms fall 2 rise 2` у реплик; фронтенды 5432/5433 внутренние.
+- At-least-once для `POST /perf/write` и `POST /user/register`
+  (повтор в `ft_load.py`): дубли диагностических записей/регистрации допустимы.
+- Вместо `kill -9 1` изнутри контейнера — `docker kill -s KILL <container>`:
+  SIGKILL для PID 1 в его PID-namespace игнорируется.
+- RPS-деградация 193 → 0 → 6 → 0 → 695 в окне kill реплики принята
+  контроллером как кратковременная плата за health-check; клиентских ошибок 0.
+- Детект HAProxy в финальном прогоне — 3.589 с (fall 2 × inter 500ms и
+  зависшая проверка); следующий шаг — `fall 1`/`timeout check`, не в этом ДЗ.

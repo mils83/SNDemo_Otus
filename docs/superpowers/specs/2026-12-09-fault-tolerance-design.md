@@ -268,3 +268,26 @@ psycopg2-пул вечно раздаёт мёртвые соединения.
 - Локальный запуск: `docker compose up -d --build` → Nginx `http://localhost:8080`,
   HAProxy stats `http://localhost:8404/stats`, масштабирование `--scale app=3`.
 - Отчёт — `docs/reports/report_fault_tolerance.md`; инструкция — README.
+
+## Уточнения после выполнения (rulings)
+
+Исходные решения выше не переписываются; фактические уточнения по итогам
+выполнения и финального ревью:
+
+- `app` не публикует порты: единственный внешний вход — nginx `:8080`; внутри
+  compose-сети app доступен как `app:8000` (публикация 8000/8004-8005 из
+  ранней версии отменена).
+- Nginx: `resolver 127.0.0.11`, `server app:8000 resolve`, `zone` для
+  динамической группы; образ зафиксирован `nginx:1.27.5-alpine` — директива
+  `resolve` требует 1.27.3+.
+- HAProxy: `timeout connect 500ms`, `retries 3`, `option redispatch`,
+  `inter 500ms fall 2 rise 2` у реплик; 5432/5433 — внутренние фронтенды,
+  наружу только stats `:8404`.
+- At-least-once для `POST /perf/write` и `POST /user/register`: повторы
+  клиента могут дать дубль диагностической записи/регистрации, это допустимо.
+- Вместо `kill -9 1` изнутри контейнера — `docker kill -s KILL <container>`
+  с хоста: SIGKILL для PID 1 в его PID-namespace игнорируется.
+- RPS-деградация 193 → 0 → 6 → 0 → 695 в окне kill реплики принята
+  контроллером: кратковременная плата за health-check, `errors=0`.
+- Детект HAProxy — 3.589 с; улучшение (`fall 1`, явный `timeout check`) —
+  следующий шаг, вне рамок этого ДЗ.
