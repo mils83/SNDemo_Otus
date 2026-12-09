@@ -9,8 +9,8 @@ GET /user/get/{id}, GET /user/search и POST /perf/write; каждый ~50-й
 Повторяются только GET: до --retries попыток с паузой 0.05 с. errors_raw —
 первый сбой запроса (до повторов), errors — запрос не удался после всех
 повторов. POST не повторяются; исключение — регистрация: при сетевой
-ошибке она повторяется, а 400 «already registered» считается успехом
-(запись уже прошла, например после таймаута).
+ошибке или HTTP 5xx она повторяется, а 400 «already registered» считается
+успехом (запись уже прошла, например после таймаута или 500).
 
 CSV: ts,rps,p50_ms,p95_ms,errors_raw,errors (окна по секундам, как в
 scripts/dialog_load.py; p50/p95 — по успешным запросам).
@@ -58,6 +58,18 @@ def _parse_upstream(r: httpx.Response) -> list:
     return [part.strip() for part in value.split(",") if part.strip()]
 
 
+def _add_upstreams(upstreams: list, r: httpx.Response):
+    """Добавить адреса ответа в копилку логического запроса без дублей.
+
+    Адрес учитывается один раз на запрос: клиентский ретрай на тот же
+    инстанс не должен раздувать by_upstream, а составной X-Upstream от
+    внутренних ретраев Nginx по-прежнему даёт все свои адреса.
+    """
+    for addr in _parse_upstream(r):
+        if addr not in upstreams:
+            upstreams.append(addr)
+
+
 def _jwt_uid(token: str) -> int | None:
     """Достать uid из payload JWT (токен получен от нашего же /login)."""
     try:
@@ -81,12 +93,14 @@ def _user_fields(username: str) -> dict:
 
 def _register(client: httpx.Client, username: str,
               retries: int) -> tuple:
-    """POST /user/register: сетевые ошибки повторяем, 400 — уже создан.
+    """POST /user/register: сетевые ошибки и 5xx повторяем, 400 — уже создан.
 
     Возвращает (ok, id | None, upstreams, raw): id есть только при 201,
     при 400 его достанет вызывающий из токена; raw — был сбой до успеха.
+    Повтор после 500 безопасен: если вставка всё же прошла, следующий
+    ответ будет 400 «already registered», и это успех.
     """
-    last_upstreams = []
+    upstreams = []
     for attempt in range(retries + 1):
         try:
             r = client.post("/user/register", json=_user_fields(username))
@@ -94,35 +108,39 @@ def _register(client: httpx.Client, username: str,
             if attempt < retries:
                 time.sleep(RETRY_PAUSE)
                 continue
-            return False, None, last_upstreams, True
-        last_upstreams = _parse_upstream(r)
+            return False, None, upstreams, True
+        _add_upstreams(upstreams, r)
         if r.status_code == 201:
-            return True, r.json().get("id"), last_upstreams, attempt > 0
+            return True, r.json().get("id"), upstreams, attempt > 0
         if r.status_code == 400:
-            # Вставка уже прошла (повтор после сетевой ошибки) — успех.
-            return True, None, last_upstreams, attempt > 0
+            # Вставка уже прошла (повтор после сбоя) — успех.
+            return True, None, upstreams, attempt > 0
+        if r.status_code >= 500 and attempt < retries:
+            # 500 мог прийти после фактической вставки — повторяем.
+            time.sleep(RETRY_PAUSE)
+            continue
         # Прочие HTTP-коды не повторяем: POST неидемпотентен.
-        return False, None, last_upstreams, True
-    return False, None, last_upstreams, True
+        return False, None, upstreams, True
+    return False, None, upstreams, True
 
 
 def _get(client: httpx.Client, url: str, params: dict | None,
          retries: int) -> tuple:
     """GET с повторами; вернуть (ok, upstreams, был_ли_сбой_до_успеха)."""
-    last_upstreams = []
+    upstreams = []
     for attempt in range(retries + 1):
         try:
             r = client.get(url, params=params)
         except httpx.HTTPError:
             ok = False
         else:
-            last_upstreams = _parse_upstream(r)
+            _add_upstreams(upstreams, r)
             ok = r.status_code == 200
         if ok:
-            return True, last_upstreams, attempt > 0
+            return True, upstreams, attempt > 0
         if attempt < retries:
             time.sleep(RETRY_PAUSE)
-    return False, last_upstreams, True
+    return False, upstreams, True
 
 
 def _write(client: httpx.Client, thread_no: int, n: int) -> tuple:
@@ -132,7 +150,9 @@ def _write(client: httpx.Client, thread_no: int, n: int) -> tuple:
                         json={"payload": f"ftload-{thread_no}-{n}"})
     except httpx.HTTPError:
         return False, [], True
-    return r.status_code == 201, _parse_upstream(r), r.status_code != 201
+    upstreams = []
+    _add_upstreams(upstreams, r)
+    return r.status_code == 201, upstreams, r.status_code != 201
 
 
 def _prepare_users(base_url: str, retries: int) -> list:
