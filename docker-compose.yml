@@ -291,6 +291,9 @@ services:
       COUNTER_DB_PASSWORD: counter
       # Бюджет соединений под max_connections PostgreSQL.
       COUNTER_DB_POOL_MAX: 8
+      # Блокирующий checkout: при Redis down все чтения идут в БД и пул
+      # может быть исчерпан — ждать свободное соединение до 5 с, не отдавая 503.
+      COUNTER_DB_CHECKOUT_TIMEOUT: "5"
       COUNTER_REDIS_URL: redis://counter-redis:6379/0
       COUNTER_CACHE_TTL: 300
       # Лабораторный статический service token; в проде — секреты/mTLS.

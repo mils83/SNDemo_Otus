@@ -8,6 +8,7 @@
 import logging
 import os
 import threading
+import time
 
 import psycopg2
 import psycopg2.extras
@@ -26,6 +27,12 @@ COUNTER_DB_PASSWORD = os.getenv("COUNTER_DB_PASSWORD", "counter")
 # max_connections PostgreSQL.
 COUNTER_DB_POOL_MIN = int(os.getenv("COUNTER_DB_POOL_MIN", "1"))
 COUNTER_DB_POOL_MAX = int(os.getenv("COUNTER_DB_POOL_MAX", "20"))
+# Блокирующий checkout: сколько ждать свободное соединение при исчерпании
+# пула и с какой паузой повторять getconn (Redis down → все чтения в БД).
+COUNTER_DB_CHECKOUT_TIMEOUT = max(
+    0.0, float(os.getenv("COUNTER_DB_CHECKOUT_TIMEOUT", "5.0")))
+COUNTER_DB_CHECKOUT_PAUSE = max(
+    0.001, float(os.getenv("COUNTER_DB_CHECKOUT_PAUSE", "0.02")))
 
 
 class CounterDBUnavailable(Exception):
@@ -63,13 +70,34 @@ def _get_pool() -> ThreadedConnectionPool:
 
 
 def get_conn():
-    """Выдать соединение из пула; ошибки пула заворачиваются в CounterDBUnavailable."""
-    try:
-        return _get_pool().getconn()
-    except CounterDBUnavailable:
-        raise
-    except (psycopg2.Error, PoolError) as exc:
-        raise CounterDBUnavailable("counter-db: соединение недоступно") from exc
+    """Выдать соединение из пула, ожидая освобождения при исчерпании.
+
+    ThreadedConnectionPool.getconn() не блокирует: при исчерпании пула
+    выбрасывает PoolError. В деградации (Redis недоступен, все чтения идут
+    в PostgreSQL) ждём свободное соединение до COUNTER_DB_CHECKOUT_TIMEOUT,
+    не удерживая замков, — иначе запросы получают 503 при живом PostgreSQL.
+    """
+    pool = _get_pool()
+    deadline = time.monotonic() + COUNTER_DB_CHECKOUT_TIMEOUT
+    while True:
+        try:
+            return pool.getconn()
+        except CounterDBUnavailable:
+            raise
+        except PoolError as exc:
+            if "closed" in str(exc).lower():
+                raise CounterDBUnavailable(
+                    "counter-db: пул соединений закрыт") from exc
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CounterDBUnavailable(
+                    "counter-db: пул соединений исчерпан, свободное "
+                    "соединение не появилось за "
+                    f"{COUNTER_DB_CHECKOUT_TIMEOUT:g} с") from exc
+            time.sleep(min(COUNTER_DB_CHECKOUT_PAUSE, remaining))
+        except psycopg2.Error as exc:
+            raise CounterDBUnavailable(
+                "counter-db: соединение недоступно") from exc
 
 
 def put_conn(conn) -> None:
