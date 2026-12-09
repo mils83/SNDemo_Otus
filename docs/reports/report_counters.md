@@ -160,16 +160,24 @@ counter_commands(idempotency_key PRIMARY KEY, payload_hash, payload jsonb,
 - Чтение — cache-aside: `HMGET`; промах → `SELECT` из PostgreSQL → заполнение через
   Lua, которое пишет значение, только если `version` не меньше уже лежащей в кэше.
   Это защищает от гонки «промах → старый SELECT → запись поверх свежего».
-- Запись после коммита обновляет кэш тем же versioned-Lua; при ошибке Redis ключ
-  удаляется, следующее чтение поднимет значение из БД.
+- Запись после коммита обновляет кэш тем же versioned-Lua. Если заполнение не
+  удалось или breaker уже открыт, ключи запоминаются в dirty-наборе: при первой
+  cache-операции после закрытия breaker они удаляются одним batch `DEL` до
+  чтения. Пока Redis недоступен, возможна выдача stale-значения из кэша — до
+  истечения TTL (300 с) или следующего успешного удаления dirty-ключей.
+- `set_many` при сбое не делает per-key `DEL` (это были бы N сетевых таймаутов):
+  сначала открывается breaker, затем все ключи пачки помечаются dirty.
 - Batch-чтение использует pipeline `HMGET`, недостающие ключи добирает одним SQL
   `WHERE (namespace, key) IN (...)`, затем pipeline-заполнение.
+- `fresh=1` у GET-эндпоинтов обходит кэш и читает PostgreSQL: этим пользуется
+  reconciliation, чтобы не сверяться с устаревшим кэшем.
 
 | Отказ | Поведение |
 | --- | --- |
-| Redis недоступен | circuit breaker на 5 секунд, чтения идут в PostgreSQL, пишется `counter_cache_failures_total`, ответы не 503 |
+| Redis недоступен | circuit breaker на 5 секунд, чтения идут в PostgreSQL, пишется `counter_cache_failures_total`; недоступность кэша не превращается в 503 |
 | PostgreSQL недоступен | чтения могут быть обслужены из кэша (stale), записи — 503; производитель повторит команду |
 | Пул `counter-db` исчерпан | `get_conn()` ждёт свободное соединение до `COUNTER_DB_CHECKOUT_TIMEOUT` (5 с) вне замков, затем 503; это осознанный предел ожидания |
+| `counter-db` зависла | `connect_timeout=2` с и `statement_timeout=5000` мс на соединениях пула; HTTP-клиент производителя ограничен `COUNTER_TIMEOUT=2` с и повторит команду |
 
 Метрики: `counter_requests_total{op,status}`, `counter_apply_seconds`,
 `counter_cache_hits_total`, `counter_cache_misses_total`,
@@ -203,8 +211,10 @@ counter не знает доменных событий и не подписыв
    откатывается: модель — at-least-once + сходимость.
 5. Crash между T2 и T3 безопасен: после рестарта relay повторит команду, а counter
    вернёт сохранённый ответ, не удвоив значение.
-6. После `COUNTER_RELAY_MAX_ATTEMPTS=20` или non-retryable 4xx строка переходит в
-   `failed` (DLQ), метрика `counter_outbox_failed`; разбор — вручную или сверкой.
+6. Сетевые ошибки/5xx, а также 401/403/429 считаются временными и повторяются с
+   backoff; после `COUNTER_RELAY_MAX_ATTEMPTS=20` или прочих 4xx (например,
+   409/422) строка переходит в `failed` (DLQ), метрика
+   `counter_outbox_failed_total`; разбор — вручную или сверкой.
 
 ### 5.3. Отметка прочитанного
 
@@ -239,12 +249,20 @@ counter:
 - `--namespace unread --user-id N` читает `dialog_unread_all(N)` (список диалогов и
   фактический unread каждого), сравнивает per-dialog ключи и `total`; перед сверкой
   по умолчанию ждёт опустошения `counter_outbox` (до 30 с), чтобы не учесть
-  increment дважды; `--no-wait` — аварийный ручной режим;
+  increment дважды; с `--fix` outbox перепроверяется перед починкой, при появлении
+  pending снимок пересобирается; `--no-wait` — аварийный ручной режим. Это не
+  freeze: сверку запускают при низком трафике, иначе события после повторной
+  проверки останутся вне снимка;
 - `--namespace posts --user-id N` или `--all` сравнивает с `COUNT(*)` из Citus после
   паузы `--settle-seconds` (по умолчанию 2 с), чтобы не перезаписать значение, пока
-  best-effort вызов ещё летит;
-- `--fix` выставляет ожидаемое значение через `PUT` с `expected_version` (при 409 —
-  повторное чтение и CAS); чинятся и per-dialog значения, и total;
+  best-effort вызов ещё летит. Для `--all` к SQL-счётчикам добавляются существующие
+  `posts:*` из листинга counter (лимит 1000 ключей): авторы без постов получают 0,
+  иначе «зависший» счётчик не был бы найден;
+- counter читается с `fresh=1` (в обход Redis): сверка не должна доверять кэшу,
+  который мог отстать от PostgreSQL;
+- `--fix` выставляет ожидаемое значение через `PUT` с `expected_version`. При 409
+  authoritative-версия берётся из `detail.current` тела ответа; если тела нет —
+  свежее чтение `fresh=1`. Чинятся и per-dialog значения, и total;
 - вывод содержит `checked`, `drifted`, `fixed`, `remaining`, `counter_drift`;
   exit code 1, если drift остался после прогона без `--fix`. `counter_drift` — поле
   вывода сверки, а не live-метрика сервиса: у counter нет доступа к источникам истины.
@@ -322,8 +340,9 @@ Nginx держит `resolver 127.0.0.11` и `server counter:8000 resolve`; по�
 | Метрика | После fix |
 | --- | --- |
 | Всего запросов | 9 920 |
+| Средний RPS | 330,67 |
+| p50 / p95 | 37,52 мс / 120,66 мс |
 | errors | **0** |
-| p95 | 120,66 мс |
 | cache failures | +13 |
 | Ответы 503 в логах counter | **0** |
 
@@ -386,7 +405,19 @@ Redis после эксперимента поднят, healthy.
   `counter/counter` и открытые `/healthz`/`/metrics` — осознанное упрощение. В
   production нужны секреты, mTLS/network policy, ограничение доступа к метрикам.
 - **Redis эфемерный.** `counter-redis` запущен без persistence; потеря кэша не теряет
-  данные, только прогревает его заново.
+  данные, только прогревает его заново. Кратковременный сбой Redis может отдать
+  stale-значение до TTL или удаления dirty-ключей; записи при этом идут в
+  PostgreSQL, а сверка читает `fresh=1`.
+- **Cold-start и изоляция compose.** `nginx`, `chat`, `counter-relay` и Prometheus
+  больше не зависят от `counter`: `docker compose up -d app chat nginx` поднимает
+  их и при остановленных `counter-db`/`counter-redis`, `:8080` отвечает. Сам
+  `counter` ждёт `counter-db` healthy, а `counter-redis` — только
+  `service_started`: кэш опционален, сервис стартует и при мёртвом Redis.
+- **Outbox не чистится.** Строки `counter_outbox` в статусах `sent`/`failed`
+  накапливаются; в production нужны retention/архивирование и разбор DLQ.
+- **DB-интеграционные тесты counter** (`tests/test_counter_store_db.py`)
+  запускаются только в контейнере `counter` (там задан `COUNTER_DB_HOST`);
+  локально они пропускаются.
 - **Cache-метрики при scale > 1 приблизительны.** `/metrics` через Nginx попадает в
   случайную реплику, у каждой свои счётчики; для baseline и chaos 2 с одной репликой
   цифры точные.
@@ -411,7 +442,7 @@ Redis после эксперимента поднят, healthy.
 - Relay в production — несколько партиционированных воркеров с лизами/leader
   election; outbox нужно чистить/архивировать.
 - Для SAGA желательно добавить трассировку `event_key`/`idempotency_key` и алерты на
-  `counter_outbox_pending`, `counter_outbox_failed`, `counter_cache_failures_total`,
+  `counter_outbox_pending`, `counter_outbox_failed_total`, `counter_cache_failures_total`,
   `counter_command_duplicates_total`.
 - Секреты, mTLS, сетевые политики и ограничение `/metrics` — обязательные шаги перед
   выкладкой за пределы лаборатории.

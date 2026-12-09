@@ -12,7 +12,10 @@
 Unread: истина — Tarantool (`read_state`/`messages`). Перед сверкой ждём,
 пока relay раздренирует `counter_outbox`: иначе сценарий «increment ещё в
 outbox → сверка выставила абсолютное значение → relay применил increment»
-даст двойной учёт. `--no-wait` — аварийный ручной режим.
+даст двойной учёт. С `--fix` outbox перепроверяется перед починкой, и при
+появлении pending снимок пересобирается. Это не freeze: сверку запускают при
+низком трафике, иначе события после повторной проверки останутся вне снимка.
+`--no-wait` — аварийный ручной режим.
 
 Posts: истина — таблица `posts` в Citus, обновление счётчика в API
 best-effort, поэтому перед сверкой выдерживается пауза `--settle-seconds`
@@ -86,20 +89,44 @@ def wait_outbox(timeout: float = 30, no_wait: bool = False) -> bool:
 
 
 def read_counters(namespace: str, keys: list[str]) -> dict[str, dict]:
-    """Batch-чтение счётчиков порциями по лимиту counter-сервиса."""
+    """Batch-чтение счётчиков порциями по лимиту counter-сервиса.
+
+    fresh=True: сверка не должна опираться на кэш, который мог отстать от
+    PostgreSQL (например, после сбоя Redis).
+    """
     items = {}
     for start in range(0, len(keys), BATCH_SIZE):
         chunk = keys[start:start + BATCH_SIZE]
-        for item in counter_client.get_many(namespace, chunk):
+        for item in counter_client.get_many(namespace, chunk, fresh=True):
             items[item["key"]] = item
     return items
+
+
+def _conflict_current(exc) -> dict | None:
+    """Достать current из 409 version_conflict; None — тело без current."""
+    payload = exc.payload if isinstance(exc.payload, dict) else {}
+    detail = payload.get("detail")
+    if not isinstance(detail, dict):
+        return None
+    current = detail.get("current")
+    if not isinstance(current, dict):
+        return None
+    try:
+        return {
+            "value": int(current.get("value") or 0),
+            "version": int(current.get("version") or 0),
+            "exists": bool(current.get("exists", True)),
+        }
+    except (TypeError, ValueError):
+        return None
 
 
 def fix_counter(namespace: str, key: str, value: int, current: dict) -> bool:
     """Выставить значение через PUT с expected_version.
 
-    При 409 (version conflict) версия перечитывается, попытка повторяется:
-    между чтением и записью счётчик мог изменить relay/другой producer.
+    При 409 (version conflict) authoritative-версия берётся из тела ответа
+    (`detail.current`); если тела нет — свежее чтение из PostgreSQL. Попытка
+    повторяется: между чтением и записью счётчик мог изменить relay/producer.
     """
     expected_version = int(current.get("version") or 0)
     for attempt in range(1, CAS_ATTEMPTS + 1):
@@ -119,8 +146,12 @@ def fix_counter(namespace: str, key: str, value: int, current: dict) -> bool:
                     file=sys.stderr,
                 )
                 return False
-            fresh = counter_client.get_one(namespace, key)
-            expected_version = int(fresh.get("version") or 0)
+            conflict = _conflict_current(exc)
+            if conflict is not None:
+                expected_version = conflict["version"]
+            else:
+                fresh = counter_client.get_one(namespace, key, fresh=True)
+                expected_version = int(fresh.get("version") or 0)
         except counter_client.CounterUnavailable as exc:
             print(
                 f"counter недоступен при починке {namespace}:{key}: {exc}",
@@ -136,6 +167,30 @@ def unread_expected(user_id: int) -> dict[str, int]:
     expected = {f"{user_id}:total": int(data["total"])}
     for dialog in data["dialogs"]:
         expected[f"{user_id}:{dialog['dialog_id']}"] = int(dialog["unread"])
+    return expected
+
+
+def unread_expected_stable(
+    user_id: int, fix: bool = False, no_wait: bool = False
+) -> dict[str, int]:
+    """Снимок unread с защитой от гонки с relay.
+
+    Сначала ждём пустой outbox и строим expected. Для --fix дополнительно
+    перепроверяем outbox перед починкой и при необходимости пересобираем
+    снимок. Это не freeze: событие, пришедшее после повторной проверки, может
+    остаться вне снимка, поэтому сверку запускают при низком трафике.
+    """
+    if not wait_outbox(timeout=30, no_wait=no_wait):
+        raise RuntimeError("counter_outbox не пуст: сверка unread отменена")
+    expected = unread_expected(user_id)
+    if fix and not no_wait:
+        if not wait_outbox(timeout=5):
+            raise RuntimeError(
+                "counter_outbox не пуст перед fix: сверка отменена"
+            )
+        # Между первым снимком и проверкой relay мог доставить события —
+        # пересобираем expected уже после дренажа.
+        expected = unread_expected(user_id)
     return expected
 
 
@@ -159,6 +214,14 @@ def posts_expected(user_id: int | None = None) -> dict[str, int]:
     if user_id is not None:
         # У автора может не быть постов: счётчик всё равно должен быть 0.
         expected.setdefault(str(user_id), 0)
+    else:
+        # --all: SQL не видит авторов без постов. Существующие posts:* всё
+        # равно сверяем и выставляем 0, иначе «зависший» счётчик не чинится.
+        # Листинг counter ограничен 1000 ключами (MAX_LIMIT сервиса).
+        for item in counter_client.list_counters("posts", "", limit=1000):
+            key = str(item.get("key") or "")
+            if key:
+                expected.setdefault(key, 0)
     return expected
 
 
@@ -272,9 +335,9 @@ def parse_args(argv=None):
 def run(args) -> dict:
     """Выполнить сверку по разобранным аргументам и вернуть отчёт."""
     if args.namespace == "unread":
-        if not wait_outbox(timeout=30, no_wait=args.no_wait):
-            raise RuntimeError("counter_outbox не пуст: сверка unread отменена")
-        expected = unread_expected(args.user_id)
+        expected = unread_expected_stable(
+            args.user_id, fix=args.fix, no_wait=args.no_wait
+        )
         user_id = args.user_id
     else:
         if args.settle_seconds > 0:

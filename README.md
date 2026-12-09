@@ -43,7 +43,7 @@ docker compose --profile monitoring up -d --build
 | redis | localhost:6379 | кэш ленты |
 | rabbitmq | localhost:5672, UI http://localhost:15672 | брокер (social/social) |
 | ws (WebSocket) | ws://localhost:8001-8003/post/feed/posted | канал обновления ленты |
-| prometheus | http://localhost:9090 | метрики Citus, RabbitMQ, API, чата, воркера и WS |
+| prometheus | http://localhost:9090 | метрики Citus, RabbitMQ, API, чата, счётчиков и relay, воркера и WS |
 | grafana | http://localhost:3000 (admin/admin) | дашборды «Citus cluster», «Online feed» и «Chat service» |
 
 Внутри compose-сети чат-сервис доступен как `http://chat:8000`, counter — как
@@ -732,11 +732,21 @@ docker compose up -d --build
 docker compose ps
 ```
 
+`nginx`, `chat`, `counter-relay` и Prometheus не зависят от `counter`: при
+остановленных `counter-db`/`counter-redis` команда
+`docker compose up -d app chat nginx` поднимает социальную часть, и `:8080`
+отвечает. `counter` при этом стартует отдельно: `counter-db` должен быть healthy,
+`counter-redis` — только запущен (кэш опционален, чтения уйдут в PostgreSQL).
+
 Сквозная проверка (7 сценариев: send→unread→read, идемпотентность, регистр,
 batch/листинг/401, posts ±1, reconciliation, health через Nginx):
 
 ```bash
 docker compose exec -T app python scripts/verify_counters.py
+
+# полный набор тестов (DB-тесты counter требуют контейнера counter:
+# локально tests/test_counter_store_db.py пропускается без COUNTER_DB_HOST)
+docker compose exec -T app python -m pytest tests/ -v
 ```
 
 ### API
@@ -837,8 +847,9 @@ docker compose exec app python scripts/counter_load.py \
   --out scripts/data/counter_load.csv
 ```
 
-Рядом с CSV пишется `counter_load.summary.json` (RPS, p50/p95, errors, cache hit
-ratio, распределение `X-Upstream`). Exit code 0 только при `errors == 0`; при
+Рядом с CSV пишется `<stem>.summary.json` (для `counter_load.csv` это
+`counter_load.summary.json`: RPS, p50/p95, errors, cache hit ratio,
+распределение `X-Upstream`). Exit code 0 только при `errors == 0`; при
 `worker_failures > 0` или нулевом числе запросов скрипт завершается с ошибкой.
 
 ### Сверка и отображение
@@ -862,9 +873,14 @@ docker compose exec app python scripts/reconcile_counters.py \
 
 Без `--fix` скрипт печатает `checked/drifted/fixed/remaining` и завершается с кодом
 1, если drift остался. Для unread перед сверкой нужно раздренировать outbox
-(скрипт делает это сам; `--no-wait` — только аварийный ручной режим). Для posts
-выдерживается пауза `--settle-seconds`, чтобы не перезаписать значение, пока
-best-effort вызов ещё летит.
+(скрипт делает это сам; с `--fix` проверяет outbox повторно и пересобирает снимок;
+`--no-wait` — только аварийный ручной режим). Это не freeze: сверку запускают при
+низком трафике. Для posts выдерживается пауза `--settle-seconds`, чтобы не
+перезаписать значение, пока best-effort вызов ещё летит; в режиме `--all`
+существующие `posts:*` из листинга counter (до 1000 ключей) сверяются даже при
+нулевом `COUNT(*)`, чтобы «зависший» счётчик автора без постов получил 0.
+Counter читается с `fresh=1` в обход кэша; при 409 версия берётся из
+`detail.current` ответа, иначе — свежим чтением.
 
 ### Chaos-сценарии
 
@@ -882,7 +898,7 @@ docker compose exec app python scripts/counter_load.py \
 docker kill -s KILL social-counter-1
 docker compose up -d --scale counter=1 counter
 
-# 2. Redis down: чтения уходят в PostgreSQL, сервис не отвечает 503.
+# 2. Redis down: чтения уходят в PostgreSQL, недоступность кэша не даёт 503.
 docker compose stop counter-redis
 docker compose exec app python scripts/counter_load.py \
   --base-url http://nginx:8081 --seconds 30 --threads 16 \
@@ -922,13 +938,18 @@ docker compose exec app python scripts/reconcile_counters.py \
 - Auth лабораторный: статический `X-Service-Token` (`counter-internal-token`) и
   креды `counter/counter`; в production нужны секреты, mTLS и network policy.
 - `counter-redis` без persistence: потеря кэша не теряет данные, только прогревает
-  его заново.
+  его заново. При кратковременном сбое Redis чтение может отдать stale-значение до
+  TTL (300 с) или удаления dirty-ключей; сверка обходит кэш через `fresh=1`.
+- `counter_outbox` не чистится: строки `sent`/`failed` накапливаются, в production
+  нужны retention/архивирование и разбор DLQ.
 - Cache-метрики при `--scale counter>1` приблизительны: `/metrics` через Nginx
   читает случайную реплику.
 - После `docker kill` возможен короткий 502, пока Nginx обновляет resolver;
   клиентский retry его поглощает.
 - При исчерпании пула `counter-db` запрос ждёт соединение до 5 секунд, поэтому
-  p95 растёт; при длительной перегрузке возможен 503 по deadline.
+  p95 растёт; при длительной перегрузке возможен 503 по deadline. На соединениях
+  пула заданы `connect_timeout=2` (`COUNTER_DB_CONNECT_TIMEOUT`) и
+  `statement_timeout=5000` мс (`COUNTER_DB_STATEMENT_TIMEOUT_MS`).
 - При `DIALOGS_BACKEND=postgres` новые read/unread-эндпоинты чата отвечают 501.
 
 ## Тестирование через Postman
