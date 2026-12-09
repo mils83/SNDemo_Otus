@@ -4,7 +4,7 @@ local tap = require('tap')
 local netbox = require('net.box')
 
 local test = tap.test('dialog UDF')
-test:plan(25)
+test:plan(51)
 
 local conn = netbox.connect('127.0.0.1:3301', { user = 'dialog', password = 'dialog' })
 test:ok(conn:is_connected(), 'подключение к Tarantool')
@@ -121,7 +121,158 @@ local ab_list = conn:call('dialog_list', { a, b })
 test:ok(#other_list == 1 and other_list[1].id == other.id and #ab_list == 7,
         'частичный ключ не захватывает чужие диалоги')
 
+-- --- read_state и counter_outbox -----------------------------------------
+
+local json = require('json')
+local outbox = conn.space.counter_outbox
+local read_state = conn.space.read_state
+local dialog_ab = a .. ':' .. b
+local dialog_cd = c .. ':' .. d
+
+-- dialog_send создаёт read_state получателя и outbox с +1.
+test:ok(type(r1.outbox_id) == 'number' and r1.outbox_id > 0,
+        'dialog_send возвращает outbox_id')
+local send_row = outbox:get({ r1.outbox_id })
+test:ok(send_row ~= nil and send_row.status == 'pending'
+        and send_row.attempts == 0 and send_row.next_attempt_at == 0,
+        'outbox send: pending, attempts=0, next_attempt_at=0')
+local send_payload = json.decode(send_row.payload)
+test:ok(#send_payload.operations == 2
+        and send_payload.operations[1].namespace == 'unread'
+        and send_payload.operations[1].key == tostring(b) .. ':' .. dialog_ab
+        and send_payload.operations[1].delta == 1
+        and send_payload.operations[2].namespace == 'unread'
+        and send_payload.operations[2].key == tostring(b) .. ':total'
+        and send_payload.operations[2].delta == 1,
+        'payload send: +1 для диалога и total')
+test:ok(send_payload.idempotency_key == send_row.event_key
+        and #send_row.event_key > 0,
+        'idempotency_key совпадает с event_key')
+
+-- unread и unread_all: b получил 5 сообщений от a, a — 2 от b.
+test:is(conn:call('dialog_unread', { b, a }).unread, 5,
+        'dialog_unread считает сообщения собеседника после baseline')
+test:is(conn:call('dialog_unread', { b, base + 999 }).unread, 0,
+        'dialog_unread без read_state — 0')
+
+local unread_all_a = conn:call('dialog_unread_all', { a })
+local ab_entry = nil
+for _, entry in ipairs(unread_all_a.dialogs) do
+    if entry.dialog_id == dialog_ab then
+        ab_entry = entry
+    end
+end
+test:ok(ab_entry ~= nil and ab_entry.peer_id == b and ab_entry.unread == 2
+        and ab_entry.last_read_id == r1.id,
+        'dialog_unread_all: диалог, peer, unread, last_read_id')
+test:is(unread_all_a.total, 2, 'dialog_unread_all: total')
+
+-- mark_read: k только по сообщениям собеседника в диапазоне (prev, new].
+local marked1 = conn:call('dialog_mark_read', { b, a, r1.id })
+test:ok(marked1.ok == true and marked1.marked == 1
+        and marked1.last_read_id == r1.id
+        and type(marked1.outbox_id) == 'number' and marked1.outbox_id > 0,
+        'dialog_mark_read: marked=k и outbox_id')
+local read_payload = json.decode(outbox:get({ marked1.outbox_id }).payload)
+test:ok(#read_payload.operations == 2
+        and read_payload.operations[1].key == tostring(b) .. ':' .. dialog_ab
+        and read_payload.operations[1].delta == -1
+        and read_payload.operations[2].key == tostring(b) .. ':total'
+        and read_payload.operations[2].delta == -1,
+        'payload read: -k для диалога и total')
+test:is(conn:call('dialog_unread', { b, a }).unread, 4,
+        'после mark_read unread уменьшился на k')
+local marked_same = conn:call('dialog_mark_read', { b, a, r1.id })
+test:ok(marked_same.ok == true and marked_same.marked == 0
+        and marked_same.outbox_id == nil,
+        'повторный mark_read: marked=0 без outbox')
+local marked_all = conn:call('dialog_mark_read', { b, a })
+test:ok(marked_all.ok == true and marked_all.marked == 4
+        and marked_all.last_read_id == after_import.id,
+        'mark_read без id: весь диалог, marked=4')
+test:is(conn:call('dialog_unread', { b, a }).unread, 0,
+        'после отметки всего unread=0')
+local foreign = conn:call('dialog_mark_read', { b, a, other.id })
+test:ok(foreign.ok == false and foreign.error == 'not_in_dialog',
+        'mark_read чужого id — not_in_dialog')
+
+-- История (dialog_import) считается прочитанной; unread даёт только новое.
+local e, f = base + 4, base + 5
+local dialog_ef = e .. ':' .. f
+conn:call('dialog_import', { {
+    { id = base + 2000, sender = e, recipient = f, text = 'hist-1', created_at = os.time() },
+    { id = base + 2001, sender = f, recipient = e, text = 'hist-2', created_at = os.time() },
+} })
+table.insert(cleanup_ids, base + 2000)
+table.insert(cleanup_ids, base + 2001)
+test:is(conn:call('dialog_unread', { f, e }).unread, 0,
+        'история без read_state считается прочитанной')
+local fresh = conn:call('dialog_send', { e, f, 'новое' })
+table.insert(cleanup_ids, fresh.id)
+test:is(conn:call('dialog_unread', { f, e }).unread, 1,
+        'первое новое сообщение: unread=1')
+test:is(conn:call('dialog_unread', { e, f }).unread, 0,
+        'у отправителя нет read_state — unread=0')
+local reply = conn:call('dialog_send', { f, e, 'ответ' })
+table.insert(cleanup_ids, reply.id)
+test:is(conn:call('dialog_unread', { e, f }).unread, 1,
+        'baseline получателя до вставки: история не всплывает')
+
+-- mark_read без read_state: baseline = max, marked=0, история не становится unread.
+local g, h = base + 6, base + 7
+local dialog_gh = g .. ':' .. h
+conn:call('dialog_import', { {
+    { id = base + 2002, sender = h, recipient = g, text = 'old', created_at = os.time() },
+} })
+table.insert(cleanup_ids, base + 2002)
+local no_state = conn:call('dialog_mark_read', { g, h })
+test:ok(no_state.ok == true and no_state.marked == 0
+        and no_state.last_read_id == base + 2002
+        and no_state.outbox_id == nil,
+        'mark_read без read_state: baseline=max, marked=0')
+test:is(conn:call('dialog_unread', { g, h }).unread, 0,
+        'mark_read без read_state не поднимает историю')
+
+-- Outbox: pending -> mark sent -> delete.
+local function pending_has(id)
+    for _, row in ipairs(conn:call('counter_outbox_pending', { 10000 })) do
+        if row.id == id then
+            return true
+        end
+    end
+    return false
+end
+
+test:ok(pending_has(other.outbox_id), 'counter_outbox_pending отдаёт pending')
+local pending_before = conn:call('counter_outbox_pending_count', {}).count
+local mark_res = conn:call('counter_outbox_mark',
+        { other.outbox_id, 'sent', 1, 0, '' })
+test:ok(mark_res.ok == true
+        and outbox:get({ other.outbox_id }).status == 'sent',
+        'counter_outbox_mark меняет статус')
+test:is(conn:call('counter_outbox_pending_count', {}).count,
+        pending_before - 1, 'sent больше не pending (count)')
+test:ok(not pending_has(other.outbox_id),
+        'counter_outbox_pending не отдаёт sent')
+local del_res = conn:call('counter_outbox_delete', { other.outbox_id })
+test:ok(del_res.ok == true and outbox:get({ other.outbox_id }) == nil,
+        'counter_outbox_delete удаляет строку')
+
 -- Уборка: тестовые строки не должны оставаться в рабочем space.
+local cleanup_outbox = {
+    r1.outbox_id, r2.outbox_id, empty.outbox_id, after_import.outbox_id,
+    other.outbox_id, fresh.outbox_id, reply.outbox_id,
+    marked1.outbox_id, marked_all.outbox_id,
+}
+for _, id in ipairs(cleanup_outbox) do
+    pcall(function() conn:call('counter_outbox_delete', { id }) end)
+end
+for _, pair in ipairs({
+    { b, dialog_ab }, { a, dialog_ab }, { d, dialog_cd },
+    { f, dialog_ef }, { e, dialog_ef }, { g, dialog_gh },
+}) do
+    pcall(function() read_state:delete({ pair[1], pair[2] }) end)
+end
 for _, id in ipairs(cleanup_ids) do
     pcall(function() conn.space.messages:delete({ id }) end)
 end

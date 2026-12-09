@@ -216,6 +216,179 @@ def test_call_on_node(monkeypatch):
     assert calls == [(1, "dialog_count", ())]
 
 
+# --- Read state, unread и outbox ------------------------------------------
+
+def test_mark_read_marks_and_returns_outbox(monkeypatch):
+    monkeypatch.setenv("DIALOGS_BACKEND", "tarantool")
+    monkeypatch.setattr(store, "NODES", ["n1:3301"])
+    calls = []
+
+    def fake_call(node_index, name, args):
+        calls.append((node_index, name, args))
+        return [{"ok": True, "marked": 3, "last_read_id": 15, "outbox_id": 42}]
+
+    monkeypatch.setattr(store, "_tt_call", fake_call)
+    result = store.mark_read(2, 1, 15)
+    assert result == {"ok": True, "marked": 3, "last_read_id": 15,
+                      "outbox_id": 42}
+    assert calls == [(store.shard_index("1:2"), "dialog_mark_read",
+                      (2, 1, 15))]
+
+
+def test_mark_read_without_outbox(monkeypatch):
+    monkeypatch.setenv("DIALOGS_BACKEND", "tarantool")
+    monkeypatch.setattr(store, "NODES", ["n1:3301"])
+    monkeypatch.setattr(
+        store, "_tt_call",
+        lambda *args: [{"ok": True, "marked": 0, "last_read_id": 5}])
+    assert store.mark_read(1, 2, 5) == {
+        "ok": True, "marked": 0, "last_read_id": 5, "outbox_id": None}
+
+
+def test_mark_read_not_in_dialog(monkeypatch):
+    monkeypatch.setenv("DIALOGS_BACKEND", "tarantool")
+    monkeypatch.setattr(store, "NODES", ["n1:3301"])
+    monkeypatch.setattr(
+        store, "_tt_call",
+        lambda *args: [{"ok": False, "error": "not_in_dialog"}])
+    assert store.mark_read(1, 2, 999) == {
+        "ok": False, "error": "not_in_dialog"}
+
+
+def test_actual_unread(monkeypatch):
+    monkeypatch.setenv("DIALOGS_BACKEND", "tarantool")
+    monkeypatch.setattr(store, "NODES", ["n1:3301"])
+    calls = []
+
+    def fake_call(node_index, name, args):
+        calls.append((node_index, name, args))
+        return [{"ok": True, "unread": "3", "last_read_id": 7}]
+
+    monkeypatch.setattr(store, "_tt_call", fake_call)
+    assert store.actual_unread(1, 2) == 3
+    assert calls == [(store.shard_index("1:2"), "dialog_unread", (1, 2))]
+
+
+def test_actual_unread_without_read_state(monkeypatch):
+    monkeypatch.setenv("DIALOGS_BACKEND", "tarantool")
+    monkeypatch.setattr(store, "NODES", ["n1:3301"])
+    monkeypatch.setattr(
+        store, "_tt_call",
+        lambda *args: [{"ok": True, "unread": 0, "last_read_id": 0}])
+    assert store.actual_unread(1, 2) == 0
+
+
+def test_actual_unread_all_merges_nodes(monkeypatch):
+    monkeypatch.setenv("DIALOGS_BACKEND", "tarantool")
+    monkeypatch.setattr(store, "NODES", ["n1:3301", "n2:3301"])
+    calls = []
+
+    def fake_call(node_index, name, args):
+        calls.append((node_index, name, args))
+        if node_index == 0:
+            return [{"ok": True, "total": 3, "dialogs": [
+                {"dialog_id": "1:2", "peer_id": 2, "unread": 3,
+                 "last_read_id": 5},
+            ]}]
+        return [{"ok": True, "total": 2, "dialogs": [
+            {"dialog_id": "1:3", "peer_id": "3", "unread": "2",
+             "last_read_id": "0"},
+        ]}]
+
+    monkeypatch.setattr(store, "_tt_call", fake_call)
+    result = store.actual_unread_all(1)
+    assert result == {
+        "dialogs": [
+            {"dialog_id": "1:2", "peer_id": 2, "unread": 3,
+             "last_read_id": 5},
+            {"dialog_id": "1:3", "peer_id": 3, "unread": 2,
+             "last_read_id": 0},
+        ],
+        "total": 5,
+    }
+    assert calls == [(0, "dialog_unread_all", (1,)),
+                     (1, "dialog_unread_all", (1,))]
+
+
+def test_outbox_pending_mapping(monkeypatch):
+    monkeypatch.setenv("DIALOGS_BACKEND", "tarantool")
+    rows = [{
+        "id": "7", "event_key": "key-1", "payload": "{\"operations\":[]}",
+        "status": "pending", "attempts": "0", "next_attempt_at": "0",
+        "last_error": "", "created_at": "123",
+    }]
+    calls = []
+
+    def fake_call(node_index, name, args):
+        calls.append((node_index, name, args))
+        return [rows]
+
+    monkeypatch.setattr(store, "_tt_call", fake_call)
+    assert store.outbox_pending(1, limit=10) == [{
+        "id": 7, "event_key": "key-1",
+        "payload": "{\"operations\":[]}", "status": "pending",
+        "attempts": 0, "next_attempt_at": 0, "last_error": "",
+        "created_at": 123,
+    }]
+    assert calls == [(1, "counter_outbox_pending", (10,))]
+
+
+def test_outbox_pending_empty(monkeypatch):
+    monkeypatch.setenv("DIALOGS_BACKEND", "tarantool")
+    monkeypatch.setattr(store, "_tt_call", lambda *args: [[]])
+    assert store.outbox_pending(0) == []
+
+
+def test_outbox_pending_count(monkeypatch):
+    monkeypatch.setenv("DIALOGS_BACKEND", "tarantool")
+    calls = []
+
+    def fake_call(node_index, name, args):
+        calls.append((node_index, name, args))
+        return [{"count": "4"}]
+
+    monkeypatch.setattr(store, "_tt_call", fake_call)
+    assert store.outbox_pending_count(1) == 4
+    assert calls == [(1, "counter_outbox_pending_count", ())]
+
+
+def test_outbox_mark(monkeypatch):
+    monkeypatch.setenv("DIALOGS_BACKEND", "tarantool")
+    calls = []
+
+    def fake_call(node_index, name, args):
+        calls.append((node_index, name, args))
+        return [{"ok": True, "id": args[0]}]
+
+    monkeypatch.setattr(store, "_tt_call", fake_call)
+    assert store.outbox_mark(1, 5, "sent", 1, 0) is None
+    assert store.outbox_mark(0, 6, "pending", 2, 100, "boom") is None
+    assert calls == [
+        (1, "counter_outbox_mark", (5, "sent", 1, 0, "")),
+        (0, "counter_outbox_mark", (6, "pending", 2, 100, "boom")),
+    ]
+
+
+def test_counter_wrappers_require_tarantool(monkeypatch):
+    monkeypatch.setenv("DIALOGS_BACKEND", "postgres")
+    monkeypatch.setattr(
+        store, "_tt_call",
+        lambda *args: pytest.fail("в postgres-режиме Tarantool не вызывается"))
+
+    calls = [
+        lambda: store.mark_read(1, 2),
+        lambda: store.actual_unread(1, 2),
+        lambda: store.actual_unread_all(1),
+        lambda: store.outbox_pending(0),
+        lambda: store.outbox_pending_count(0),
+        lambda: store.outbox_mark(0, 1, "sent", 1, 0),
+    ]
+    for call in calls:
+        with pytest.raises(RuntimeError,
+                           match="counter integration requires tarantool"):
+            call()
+
+
 # --- PostgreSQL/Citus -----------------------------------------------------
 
 def test_pg_send_inserts(monkeypatch, fake_db):

@@ -252,6 +252,108 @@ def _tt_send(sender_id: int, recipient_id: int, text: str) -> dict:
     raise RuntimeError(f"dialog_send: неожиданный ответ {payload!r}")
 
 
+# --- Read state, unread и outbox --------------------------------------------
+
+def _require_tarantool() -> None:
+    """Счётчики unread живут только в Tarantool; postgres — baseline прошлого ДЗ."""
+    if backend() != "tarantool":
+        raise RuntimeError("counter integration requires tarantool")
+
+
+def mark_read(a: int, b: int, last_read_id: int | None = None) -> dict:
+    """Отметить прочитанное в диалоге a-b.
+
+    Возвращает {"ok": True, "marked", "last_read_id", "outbox_id"} или
+    {"ok": False, "error": "not_in_dialog"}; сеть — BackendUnavailable.
+    """
+    _require_tarantool()
+    dialog = dialogs.dialog_id(a, b)
+    payload = _payload(_tt_call(
+        shard_index(dialog), "dialog_mark_read", (a, b, last_read_id)))
+    if not payload.get("ok"):
+        return {"ok": False, "error": payload.get("error", "error")}
+    outbox_id = payload.get("outbox_id")
+    return {
+        "ok": True,
+        "marked": int(payload.get("marked", 0)),
+        "last_read_id": int(payload.get("last_read_id", 0)),
+        "outbox_id": int(outbox_id) if outbox_id is not None else None,
+    }
+
+
+def actual_unread(a: int, b: int) -> int:
+    """Фактическое число непрочитанных в диалоге a-b (fallback/reconciliation)."""
+    _require_tarantool()
+    dialog = dialogs.dialog_id(a, b)
+    payload = _payload(_tt_call(
+        shard_index(dialog), "dialog_unread", (a, b)))
+    return int(payload.get("unread", 0))
+
+
+def actual_unread_all(user_id: int) -> dict:
+    """Фактический unread по всем диалогам пользователя.
+
+    Диалоги шардированы, поэтому спрашиваем каждый узел и сливаем списки;
+    total считаем по уже слитым значениям.
+    """
+    _require_tarantool()
+    by_dialog = {}
+    for node_index in range(len(NODES)):
+        payload = _payload(
+            _tt_call(node_index, "dialog_unread_all", (user_id,)))
+        for entry in payload.get("dialogs") or []:
+            dialog = str(entry["dialog_id"])
+            by_dialog[dialog] = {
+                "dialog_id": dialog,
+                "peer_id": int(entry["peer_id"]),
+                "unread": int(entry["unread"]),
+                "last_read_id": int(entry["last_read_id"]),
+            }
+    items = [by_dialog[key] for key in sorted(by_dialog)]
+    return {"dialogs": items,
+            "total": sum(item["unread"] for item in items)}
+
+
+def outbox_pending(node_index: int, limit: int = 50) -> list:
+    """Pending-строки outbox узла, готовые к отправке (next_attempt_at <= now)."""
+    _require_tarantool()
+    data = _tt_call(node_index, "counter_outbox_pending", (limit,))
+    rows = data[0] if isinstance(data, (list, tuple)) and data else []
+    result = []
+    for row in rows or []:
+        result.append({
+            "id": int(row["id"]),
+            "event_key": row["event_key"],
+            "payload": row["payload"],
+            "status": row["status"],
+            "attempts": int(row["attempts"]),
+            "next_attempt_at": int(row["next_attempt_at"]),
+            "last_error": row.get("last_error", ""),
+            "created_at": int(row["created_at"]),
+        })
+    return result
+
+
+def outbox_pending_count(node_index: int) -> int:
+    """Число всех pending-строк узла (включая отложенные retry)."""
+    _require_tarantool()
+    payload = _payload(
+        _tt_call(node_index, "counter_outbox_pending_count", ()))
+    return int(payload.get("count", 0))
+
+
+def outbox_mark(node_index: int, row_id: int, status: str, attempts: int,
+                next_attempt_at: int, last_error: str = "") -> None:
+    """Обновить статус/попытки/next_attempt_at/last_error строки outbox."""
+    _require_tarantool()
+    payload = _payload(_tt_call(
+        node_index, "counter_outbox_mark",
+        (row_id, status, attempts, next_attempt_at, last_error)))
+    if not payload.get("ok"):
+        logger.warning("counter_outbox_mark(%s): %s",
+                       row_id, payload.get("error"))
+
+
 def list_messages(a: int, b: int, limit: int = 50,
                   before_id: int | None = None) -> dict:
     """Страница диалога newest-first: {"messages": [...], "has_more": bool}.
