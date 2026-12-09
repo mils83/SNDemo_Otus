@@ -647,7 +647,7 @@ curl -s -o /dev/null -w '%{http_code}\n' http://localhost:8080/docs
 # HAProxy дублирует событие: raw-строка + WARNING (syslog)
 docker compose logs haproxy | grep -E 'is (DOWN|UP)'
 # только композитные строки (внутренние ретраи Nginx), не все запросы
-docker compose logs nginx | grep -E 'ust="[^"]+, '
+docker compose logs nginx | grep -E 'ust=[0-9]+, '
 docker compose exec -T coordinator psql -U postgres -d social_network \
   -c "SELECT count(*), max(id) FROM write_test;"
 
