@@ -572,7 +572,8 @@ Prometheus подхватывает реплики через DNS-дискаве
 
 ### Запуск
 
-На свежем volume достаточно одной команды:
+На свежем volume, по ожиданию, достаточно одной команды (clean-volume setup
+отдельно не проверялся — проверен только существующий volume):
 
 ```bash
 docker compose up -d --build
@@ -581,8 +582,9 @@ docker compose up -d --build
 Если volume координатора уже существовал до этого ДЗ, init-скрипты на нём не
 выполняются: роль `replicator` и правило `pg_hba` нужно добавить разово, двумя
 командами **до** полного запуска стека (иначе реплики не смогут сделать
-`pg_basebackup`). На свежем volume это делает
-`scripts/coordinator_replication.sql` автоматически, и порядок не важен.
+`pg_basebackup`). На свежем volume это должен делать
+`scripts/coordinator_replication.sql` автоматически (ожидание: clean-volume
+setup не проверялся), и тогда порядок не важен.
 
 ```bash
 # существующий volume: разовый setup репликации (выполняется один раз)
@@ -642,7 +644,9 @@ docker compose exec -T --index 1 app python -m pytest tests/ -v
 
 Нагрузка идёт через Nginx; за 90 секунд 8 потоков шлют смесь `GET /user/get`,
 `GET /user/search`, `POST /perf/write` и изредка `POST /user/register`. Клиент
-повторяет GET и диагностическую запись `/perf/write` до `--retries` раз;
+повторяет GET и диагностическую запись `/perf/write`, а также
+`POST /user/register` при сетевой ошибке или 5xx до `--retries` раз; ответ
+400 «already registered» считается успехом — запись уже прошла.
 `errors_raw` — сбои до повторов, `errors` — после (exit code 0 только при
 `errors == 0`). Повтор `/perf/write` — at-least-once, дубли строк `write_test`
 допустимы.
