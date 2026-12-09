@@ -6,11 +6,13 @@ GET /user/get/{id}, GET /user/search и POST /perf/write; каждый ~50-й
 с адресами инстансов app, обслуживших запрос (через запятую при ретрае),
 поэтому сводка содержит распределение по этим адресам.
 
-Повторяются только GET: до --retries попыток с паузой 0.05 с. errors_raw —
-первый сбой запроса (до повторов), errors — запрос не удался после всех
-повторов. POST не повторяются; исключение — регистрация: при сетевой
-ошибке или HTTP 5xx она повторяется, а 400 «already registered» считается
-успехом (запись уже прошла, например после таймаута или 500).
+Повторяются GET и диагностическая запись POST /perf/write: до --retries
+попыток с паузой 0.05 с. Повтор записи — at-least-once: если ответ потерян
+после вставки, в write_test появится дубль строки, это безвредно.
+Регистрация тоже повторяется при сетевой ошибке или HTTP 5xx, а 400
+«already registered» считается успехом (запись уже прошла, например после
+таймаута или 500). errors_raw — один раз на логический запрос (сбой до
+успеха), errors — только запросы, не удавшиеся после всех повторов.
 
 CSV: ts,rps,p50_ms,p95_ms,errors_raw,errors (окна по секундам, как в
 scripts/dialog_load.py; p50/p95 — по успешным запросам).
@@ -143,16 +145,29 @@ def _get(client: httpx.Client, url: str, params: dict | None,
     return False, upstreams, True
 
 
-def _write(client: httpx.Client, thread_no: int, n: int) -> tuple:
-    """POST /perf/write без повторов; вернуть (ok, upstreams, raw)."""
-    try:
-        r = client.post("/perf/write",
-                        json={"payload": f"ftload-{thread_no}-{n}"})
-    except httpx.HTTPError:
-        return False, [], True
+def _write(client: httpx.Client, thread_no: int, n: int,
+           retries: int) -> tuple:
+    """POST /perf/write с at-least-once повторами.
+
+    Повтор после сетевой ошибки или не-201 может дать дубль строки
+    в write_test: запись диагностическая, дубль безвреден. Вернуть
+    (ok, upstreams, был_ли_сбой_до_успеха).
+    """
     upstreams = []
-    _add_upstreams(upstreams, r)
-    return r.status_code == 201, upstreams, r.status_code != 201
+    for attempt in range(retries + 1):
+        try:
+            r = client.post("/perf/write",
+                            json={"payload": f"ftload-{thread_no}-{n}"})
+        except httpx.HTTPError:
+            ok = False
+        else:
+            _add_upstreams(upstreams, r)
+            ok = r.status_code == 201
+        if ok:
+            return True, upstreams, attempt > 0
+        if attempt < retries:
+            time.sleep(RETRY_PAUSE)
+    return False, upstreams, True
 
 
 def _prepare_users(base_url: str, retries: int) -> list:
@@ -233,7 +248,8 @@ def run_load(base_url: str = BASE_URL, seconds: int = 60, threads: int = 8,
                             {"first_name": target["first_name"],
                              "last_name": target["last_name"]}, retries)
                     else:
-                        ok, ups, raw = _write(client, thread_no, n)
+                        ok, ups, raw = _write(
+                            client, thread_no, n, retries)
                 record((time.perf_counter() - t0) * 1000, ok, raw, ups)
 
     workers = [threading.Thread(target=worker,

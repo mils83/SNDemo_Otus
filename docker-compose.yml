@@ -288,7 +288,8 @@ services:
 
   app:
     build: .
-    # Без container_name: масштабируется (--scale app=2), Nginx на :8080.
+    # Без container_name: масштабируется (--scale app=N), наружу — только
+    # через nginx (:8080); внутри сети app доступен как app:8000.
     environment:
       # Запись — через HAProxy в координатор, чтение — через HAProxy
       # на потоковые реплики (roundrobin, fallback на координатор).
@@ -304,9 +305,6 @@ services:
       CHAT_URL: http://chat:8000
       # Общий с chat секрет: токены выписывает монолит, проверяют оба.
       JWT_SECRET: ${JWT_SECRET:-super-secret-key-change-in-production}
-    ports:
-      - "8000:8000"
-      - "8004-8005:8000"
     volumes:
       # Скрипты и тесты ДЗ живут рядом с кодом и запускаются в контейнере:
       # docker compose exec app python scripts/<script>.py / pytest tests/
@@ -326,7 +324,7 @@ services:
 
   # Точка входа в масштабируемый app: живые инстансы и переезд при ошибках.
   nginx:
-    image: nginx:1.27-alpine
+    image: nginx:1.27.5-alpine
     container_name: social_nginx
     ports:
       - "8080:80"
