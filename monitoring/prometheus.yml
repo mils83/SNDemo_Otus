@@ -1,5 +1,5 @@
 # Единый Prometheus стенда: Citus-узлы (postgres-exporter), RabbitMQ,
-# API, чат-сервис, воркер ленты и WebSocket-сервис.
+# API, чат-сервис, сервис счётчиков, воркер ленты и WebSocket-сервис.
 # Метка node проставляется статически per-target — по ней templating дашборда.
 # Реплики worker/ws/chat находятся через DNS SD: --scale добавляет targets без
 # перезапуска Prometheus (refresh_interval 5s).
@@ -37,6 +37,15 @@ scrape_configs:
     metrics_path: /metrics
     dns_sd_configs:
       - names: ["chat"]
+        type: A
+        port: 8000
+        refresh_interval: 5s
+
+  # Реплики counter находятся через DNS SD после --scale counter=N.
+  - job_name: counter
+    metrics_path: /metrics
+    dns_sd_configs:
+      - names: ["counter"]
         type: A
         port: 8000
         refresh_interval: 5s
