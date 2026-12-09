@@ -48,28 +48,42 @@ local empty = conn:call('dialog_send', { a, b, '' })
 table.insert(cleanup_ids, empty.id)
 test:ok(empty.ok == true, 'пустой текст допустим')
 
+-- Импортные id обязаны быть выше текущего sequence. base — time-derived и
+-- на пересозданном стенде (или после wrap os.time() % 100000000) может
+-- оказаться ниже уже израсходованных id: тогда base+1000.. станут старше
+-- r1 и сломают порядок сообщений, хотя UDF работает верно. Probe-send даёт
+-- фактический current sequence, от него и отсчитываем import id.
+local probe_a, probe_b = base + 8, base + 9
+local probe_dialog = probe_a .. ':' .. probe_b
+local probe = conn:call('dialog_send', { probe_a, probe_b, 'probe' })
+table.insert(cleanup_ids, probe.id)
+local import_id1 = probe.id + 1000
+local import_id2 = probe.id + 1001
+local import_id3 = probe.id + 1002
+
 local import_rows = {
-    { id = base + 1000, sender = a, recipient = b, text = 'imp-1', created_at = os.time() },
-    { id = base + 1001, sender = b, recipient = a, text = 'imp-2', created_at = os.time() },
+    { id = import_id1, sender = a, recipient = b, text = 'imp-1', created_at = os.time() },
+    { id = import_id2, sender = b, recipient = a, text = 'imp-2', created_at = os.time() },
     -- заведомо неверный dialog_id: UDF обязан пересчитать ключ сам
-    { id = base + 1002, sender = a, recipient = b, text = 'imp-3', dialog_id = 'broken', created_at = os.time() },
+    { id = import_id3, sender = a, recipient = b, text = 'imp-3', dialog_id = 'broken', created_at = os.time() },
 }
-table.insert(cleanup_ids, base + 1000)
-table.insert(cleanup_ids, base + 1001)
-table.insert(cleanup_ids, base + 1002)
+table.insert(cleanup_ids, import_id1)
+table.insert(cleanup_ids, import_id2)
+table.insert(cleanup_ids, import_id3)
 local imported = conn:call('dialog_import', { import_rows })
 test:ok(imported.ok == true and imported.imported == 3, 'dialog_import вставляет строки')
 
-local found = conn:call('dialog_has', { base + 1002 })
+local found = conn:call('dialog_has', { import_id3 })
 test:ok(found.exists == true, 'dialog_has находит импортированное по каноническому ключу')
 
 conn:call('dialog_import', { import_rows })
 local count = conn:call('dialog_count', {})
-test:is(count.count, before.count + 6, 'повторный импорт не дублирует строки')
+-- +7: r1, r2, empty, probe и три импортированные строки.
+test:is(count.count, before.count + 7, 'повторный импорт не дублирует строки')
 
 local after_import = conn:call('dialog_send', { a, b, 'после импорта' })
 table.insert(cleanup_ids, after_import.id)
-test:ok(after_import.id > base + 1002, 'sequence поднят выше импортированных id')
+test:ok(after_import.id > import_id3, 'sequence поднят выше импортированных id')
 
 -- После импорта в диалоге 7 сообщений: r1, r2, empty, imp-1..3, after_import.
 local full = conn:call('dialog_list', { a, b })
@@ -78,10 +92,10 @@ test:is(#full, 7, 'без limit dialog_list отдаёт весь диалог')
 -- Пагинация limit/before_id: страницы не пересекаются и не теряют сообщений.
 local page1 = conn:call('dialog_list', { a, b, 3 })
 test:ok(#page1 == 3 and page1[1].id == after_import.id
-        and page1[3].id == base + 1001,
+        and page1[3].id == import_id2,
         'первая страница: 3 самых новых сообщения')
 local page2 = conn:call('dialog_list', { a, b, 3, page1[3].id })
-test:ok(#page2 == 3 and page2[1].id == base + 1000
+test:ok(#page2 == 3 and page2[1].id == import_id1
         and page2[3].id == r2.id,
         'вторая страница продолжает с before_id, без дублей')
 
@@ -260,15 +274,16 @@ test:ok(del_res.ok == true and outbox:get({ other.outbox_id }) == nil,
 
 -- Уборка: тестовые строки не должны оставаться в рабочем space.
 local cleanup_outbox = {
-    r1.outbox_id, r2.outbox_id, empty.outbox_id, after_import.outbox_id,
-    other.outbox_id, fresh.outbox_id, reply.outbox_id,
-    marked1.outbox_id, marked_all.outbox_id,
+    r1.outbox_id, r2.outbox_id, empty.outbox_id, probe.outbox_id,
+    after_import.outbox_id, other.outbox_id, fresh.outbox_id,
+    reply.outbox_id, marked1.outbox_id, marked_all.outbox_id,
 }
 for _, id in ipairs(cleanup_outbox) do
     pcall(function() conn:call('counter_outbox_delete', { id }) end)
 end
 for _, pair in ipairs({
     { b, dialog_ab }, { a, dialog_ab }, { d, dialog_cd },
+    { probe_b, probe_dialog },
     { f, dialog_ef }, { e, dialog_ef }, { g, dialog_gh },
 }) do
     pcall(function() read_state:delete({ pair[1], pair[2] }) end)
