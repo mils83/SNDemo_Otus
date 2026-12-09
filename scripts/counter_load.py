@@ -252,28 +252,37 @@ def run_load(base_url: str, seconds: int, threads: int, read_ratio: float,
         record_upstream(response)
         return payload is not None, attempts
 
+    worker_errors = []
+
     def worker(thread_index: int) -> None:
-        rng = random.Random(1000 + thread_index)
-        client_limits = httpx.Limits(
-            max_connections=4, max_keepalive_connections=2)
-        with httpx.Client(
-                base_url=base_url, timeout=10, headers=HEADERS,
-                limits=client_limits) as client:
-            while not stop.is_set():
-                kind = "read" if rng.random() < read_ratio else "write"
-                started = time.perf_counter()
-                try:
-                    if kind == "read":
-                        ok, attempts = read_operation(client, rng)
-                    else:
-                        ok, attempts = write_operation(client, rng)
-                except Exception:  # noqa: BLE001 — неожиданный сбой = ошибка
-                    ok, attempts = False, 1
-                latency_ms = (time.perf_counter() - started) * 1000
-                if ok and attempts > 1:
-                    with lock:
-                        stats["retried_operations"] += 1
-                record(kind, latency_ms, ok)
+        """Поток-нагрузчик: фатальная ошибка фиксируется и завершает поток."""
+        try:
+            rng = random.Random(1000 + thread_index)
+            client_limits = httpx.Limits(
+                max_connections=4, max_keepalive_connections=2)
+            with httpx.Client(
+                    base_url=base_url, timeout=10, headers=HEADERS,
+                    limits=client_limits) as client:
+                while not stop.is_set():
+                    kind = "read" if rng.random() < read_ratio else "write"
+                    started = time.perf_counter()
+                    try:
+                        if kind == "read":
+                            ok, attempts = read_operation(client, rng)
+                        else:
+                            ok, attempts = write_operation(client, rng)
+                    except Exception:  # noqa: BLE001 — неожиданный сбой = ошибка
+                        ok, attempts = False, 1
+                    latency_ms = (time.perf_counter() - started) * 1000
+                    if ok and attempts > 1:
+                        with lock:
+                            stats["retried_operations"] += 1
+                    record(kind, latency_ms, ok)
+        except Exception as exc:  # noqa: BLE001 — поток не должен умирать молча
+            with lock:
+                worker_errors.append(
+                    f"worker {thread_index}: {type(exc).__name__}: {exc}")
+            record("error", 0.0, False)
 
     workers = [
         threading.Thread(target=worker, args=(index,), daemon=True)
@@ -339,9 +348,12 @@ def run_load(base_url: str, seconds: int, threads: int, read_ratio: float,
                 last_events = events
 
         stop.set()
+        # Каждый HTTP-запрос ограничен timeout; join без таймаута гарантирует,
+        # что хвостовые операции попадут в buckets до финального flush.
         for thread in workers:
-            thread.join(timeout=35)
+            thread.join()
         with lock:
+            worker_failures = list(worker_errors)
             for index in sorted(buckets):
                 last_events.extend(buckets.pop(index))
         flush(writer, seconds - 1, last_events)
@@ -370,6 +382,8 @@ def run_load(base_url: str, seconds: int, threads: int, read_ratio: float,
         "read_ratio": read_ratio,
         "retries": retries,
         "keys_seeded": len(keys),
+        "workers": len(workers),
+        "worker_failures": len(worker_failures),
         "total": totals["total"],
         "read_requests": totals["read"],
         "write_requests": totals["write"],
@@ -392,6 +406,12 @@ def run_load(base_url: str, seconds: int, threads: int, read_ratio: float,
     summary_path.write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if worker_failures:
+        raise RuntimeError(
+            "потоки нагрузки завершились с ошибкой: "
+            + "; ".join(worker_failures))
+    if totals["total"] == 0:
+        raise RuntimeError("нагрузка не выполнила ни одной операции")
     return summary
 
 
