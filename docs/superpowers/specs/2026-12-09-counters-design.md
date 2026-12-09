@@ -434,8 +434,11 @@ UDF:
 
 - один экземпляр; читает pending-строки с обоих узлов Tarantool;
 - вызывает counter `apply` с `idempotency_key = event_key`;
-- успех → `status=sent`; ошибка → `attempts+1`, `next_attempt_at` с backoff
-  (1, 2, 4, 8, 16, 30 с, jitter), `last_error`;
+- успех → `status=sent`; retryable-ошибка → `attempts+1`, `next_attempt_at`
+  с backoff (1, 2, 4, 8, 16, 30 с, jitter), `last_error`;
+- после `COUNTER_RELAY_MAX_ATTEMPTS=20` или non-retryable 4xx (например, 409
+  idempotency conflict) — `status=failed` (DLQ): строка больше не выбирается,
+  метрика `counter_outbox_failed`, разбор вручную/сверкой;
 - crash между отправкой и отметкой безопасен: повтор дедуплицируется counter;
 - метрики на `:9101`: `counter_outbox_pending`, обработанные/ошибки;
 - масштабирование relay (несколько экземпляров) — не-цель; в проде нужны
@@ -549,7 +552,8 @@ Counter `/metrics`:
 Relay `:9101`:
 
 - `counter_outbox_pending` (gauge по узлам);
-- `counter_outbox_processed_total`, `counter_outbox_errors_total`.
+- `counter_outbox_processed_total`, `counter_outbox_errors_total`,
+  `counter_outbox_failed`.
 
 Prometheus: job `counter` через DNS SD (как `chat`), job `counter-relay`
 static/DNS. Grafana-дашборд — опционально; для сдачи достаточно метрик и
