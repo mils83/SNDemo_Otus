@@ -352,7 +352,9 @@ pool exhausted». Дефект найден этим прогоном и исп�
 (`COUNTER_DB_CHECKOUT_TIMEOUT=5`): `get_conn()` ждёт свободное соединение вне
 замков, после чего отдаёт `CounterDBUnavailable`. Контрольный прогон дал errors=0 и
 0 ответов 503; цена — рост p95 до 120,66 мс, потому что запросы ждут соединение.
-Redis после эксперимента поднят, healthy.
+Повторный прогон fix-wave (16 потоков, 30 с): 9 756 запросов, errors **0**,
+avg RPS 325,2, p50/p95 37,73/124,77 мс, cache failures +17. Redis после
+эксперимента поднят, healthy.
 
 ### 6.4. Chaos 3 — остановлены counter и counter-relay
 
@@ -376,12 +378,34 @@ Redis после эксперимента поднят, healthy.
 
 - Posts: create → `posts:{author}` +1, delete → −1; при сбое counter расхождение
   чинится `reconcile_counters.py --namespace posts`.
-- `pytest tests/` — **174 passed, 7 skipped** (7 skipped — DB-тесты, требующие
-  отдельного окружения).
+- `pytest tests/` в `app` — **209 passed, 7 skipped** (7 skipped — DB-тесты
+  counter, которым нужен `COUNTER_DB_HOST`); те же 7 тестов в контейнере
+  `counter` — **7 passed**.
 - `verify_counters.py` — **7/7 PASS**; `verify_chat.py` — **6/6**, `verify_feed.py` —
   **15/15**, `verify_ws.py` — **4/4**.
 - `docker compose ps`: app/chat/counter/counter-relay/counter-db/counter-redis,
   оба Tarantool, nginx и остальной стек — Up; ключевые сервисы healthy.
+
+### 6.7. Проверки fix-wave
+
+- **Cold-start.** Остановлены `counter`, `counter-relay`, `counter-db` и
+  `counter-redis`; `docker compose up -d app chat nginx` поднял социальную часть,
+  `:8080` ответил 200, chat healthy, counter не стартовал. После
+  `docker compose up -d counter-db counter-redis counter counter-relay` все
+  четыре сервиса стали healthy.
+- **Fresh-чтение.** После прямой правки `counter-db` (`value=99`, `version=2`)
+  обычный GET вернул кэшированное `value=1`, а `?fresh=1` — `value=99`,
+  подтверждая обход кэша для сверки.
+- **Dirty-ключи.** Unit-тесты: сбой `set_many` на 100 ключах даёт один pipeline и
+  ни одного per-key `DEL`; после закрытия breaker stale-ключ удаляется batch `DEL`
+  до `HMGET`. На стенде остановка Redis на время чтения не дала 503/ошибок
+  (chaos 2), записи шли в PostgreSQL.
+- **Posts --all.** Счётчик `posts:999999=7` без постов у автора: сверка
+  `--namespace posts --all --fix` увидела его (SQL пуст), выставила 0
+  (`fixed=5`, `remaining=0`), повторное `fresh=1`-чтение вернуло 0.
+- **Unread reconciliation.** После сценариев verify: `checked=2 drifted=0
+  remaining=0 counter_drift=0`.
+- **DB timeouts.** На соединении пула `SHOW statement_timeout` → `5s`.
 
 ## 7. Ограничения и production notes
 
