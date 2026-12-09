@@ -133,6 +133,42 @@ def test_process_pending_rejected_marks_failed(fake_store, fake_counter):
     assert "idempotency conflict" in mark["last_error"]
 
 
+@pytest.mark.parametrize("status_code", [401, 403, 429])
+def test_process_pending_temporary_rejection_retries(
+    fake_store, fake_counter, status_code
+):
+    """401/403/429 — временные: pending с backoff, не DLQ."""
+    fake_store.rows[0] = [outbox_row()]
+    fake_counter.error = CounterRejected(
+        {"detail": "try later"}, status_code)
+    before = int(time.time())
+
+    processed = relay.process_pending(0)
+
+    assert processed == 0
+    mark = fake_store.marks[0]
+    assert mark["status"] == "pending"
+    assert mark["attempts"] == 1
+    assert mark["next_attempt_at"] > before
+    assert "try later" in mark["last_error"]
+
+
+def test_process_pending_unexpected_error_retries(fake_store, fake_counter):
+    """Неожиданная ошибка строки: attempts+1 и backoff, а не hot-loop."""
+    fake_store.rows[0] = [outbox_row(attempts=2)]
+    fake_counter.error = ValueError("boom")
+    before = int(time.time())
+
+    processed = relay.process_pending(0)
+
+    assert processed == 0
+    mark = fake_store.marks[0]
+    assert mark["status"] == "pending"
+    assert mark["attempts"] == 3
+    assert mark["next_attempt_at"] > before
+    assert "unexpected" in mark["last_error"]
+
+
 def test_process_pending_max_attempts_marks_failed(fake_store, fake_counter):
     fake_store.rows[0] = [outbox_row(attempts=20)]
     fake_counter.error = CounterUnavailable("counter down")

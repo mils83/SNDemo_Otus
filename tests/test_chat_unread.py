@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 import chat.main as chat_main
 from chat.main import app
 from chat.store import BackendUnavailable
-from counter_client import CounterUnavailable
+from counter_client import CounterRejected, CounterUnavailable
 
 
 class FakeStore:
@@ -122,6 +122,13 @@ def test_read_without_body_marks_all(client, fake_store):
     assert fake_store.marked == [(1, 2, None)]
 
 
+def test_read_negative_id_422(client, fake_store):
+    r = client.post("/v1/dialogs/2/read", json={"last_read_id": -1})
+
+    assert r.status_code == 422
+    assert fake_store.marked == []
+
+
 def test_read_unknown_id_400(client, fake_store):
     fake_store.mark_result = {"ok": False, "error": "not_in_dialog"}
 
@@ -162,6 +169,20 @@ def test_unread_counter_value(client, fake_counter):
 
 def test_unread_counter_down_falls_back_to_actual(client, fake_store, fake_counter):
     fake_counter.error = CounterUnavailable("counter down")
+    fake_store.actual[(1, 2)] = 4
+
+    r = client.get("/v1/dialogs/2/unread")
+
+    assert r.status_code == 200
+    assert r.json() == {"unread": 4, "source": "actual"}
+    assert fake_store.actual_calls == [(1, 2)]
+
+
+def test_unread_counter_rejected_falls_back_to_actual(
+    client, fake_store, fake_counter
+):
+    """401/403/429 от counter — деградация к actual, а не 500."""
+    fake_counter.error = CounterRejected({"detail": "invalid token"}, 401)
     fake_store.actual[(1, 2)] = 4
 
     r = client.get("/v1/dialogs/2/unread")

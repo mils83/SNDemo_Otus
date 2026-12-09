@@ -4,9 +4,10 @@
 Отдельный процесс (`python -m chat.relay`, compose-сервис counter-relay).
 Читает pending-строки `counter_outbox` с обоих узлов Tarantool и вызывает
 `POST /v1/counters/apply` counter-сервиса с `idempotency_key = event_key`.
-Успех → `sent`; retryable-ошибка → `pending` с экспоненциальным backoff;
-4xx (CounterRejected) или исчерпание попыток → `failed` (DLQ). Повтор после
-crash между apply и отметкой безопасен: counter дедуплицирует по ключу.
+Успех → `sent`; retryable-ошибка (сеть/5xx, а также 401/403/429) → `pending`
+с экспоненциальным backoff; прочие 4xx или исчерпание попыток → `failed`
+(DLQ). Повтор после crash между apply и отметкой безопасен: counter
+дедуплицирует по ключу.
 
 Масштабирование relay (несколько экземпляров) — не-цель: в проде нужны
 партиционирование или лизы. Метрики — на :9101 (healthcheck и Prometheus).
@@ -79,6 +80,13 @@ def _fail(node_index: int, row_id: int, attempts: int, error: str) -> None:
     _mark(node_index, row_id, "failed", attempts, 0, error)
 
 
+def _retry(node_index: int, row_id: int, attempts: int, error: str) -> None:
+    """Повторить позже с backoff: строка остаётся pending."""
+    next_attempt_at = _retry_at(attempts)
+    OUTBOX_ERRORS.inc()
+    _mark(node_index, row_id, "pending", attempts, next_attempt_at, error)
+
+
 def _process_row(node_index: int, row: dict) -> int:
     """Обработать одну строку; 1 — доставлено, 0 — нет (retry/failed)."""
     row_id = int(row["id"])
@@ -105,7 +113,21 @@ def _process_row(node_index: int, row: dict) -> int:
     try:
         counter_client.apply(operations, event_key)
     except CounterRejected as exc:
-        # 4xx повтором не лечится (например, 409 idempotency conflict).
+        # 401/403/429 — временные причины (токен/квота/лимит): повторяем с
+        # backoff, как сетевые ошибки. Прочие 4xx (409 idempotency conflict,
+        # 422) повтором не лечатся — DLQ.
+        if exc.status_code in (401, 403, 429):
+            if attempts >= COUNTER_RELAY_MAX_ATTEMPTS:
+                logger.error("outbox %s/%s: попытки исчерпаны (%d): %s",
+                             node_index, row_id, attempts, exc)
+                _fail(node_index, row_id, attempts, str(exc))
+                return 0
+            logger.warning("outbox %s/%s: counter отклонил временно "
+                           "(HTTP %s), повтор с backoff (попытка %d/%d)",
+                           node_index, row_id, exc.status_code, attempts,
+                           COUNTER_RELAY_MAX_ATTEMPTS)
+            _retry(node_index, row_id, attempts, str(exc))
+            return 0
         logger.error("outbox %s/%s отклонён counter: %s",
                      node_index, row_id, exc)
         _fail(node_index, row_id, attempts, str(exc))
@@ -116,15 +138,11 @@ def _process_row(node_index: int, row: dict) -> int:
                          node_index, row_id, attempts, exc)
             _fail(node_index, row_id, attempts, str(exc))
             return 0
-        next_attempt_at = _retry_at(attempts)
-        logger.warning("outbox %s/%s: counter недоступен (%s), "
-                       "повтор через %d c (попытка %d/%d)",
-                       node_index, row_id, exc,
-                       next_attempt_at - int(time.time()), attempts,
+        logger.warning("outbox %s/%s: counter недоступен (%s), повтор с "
+                       "backoff (попытка %d/%d)",
+                       node_index, row_id, exc, attempts,
                        COUNTER_RELAY_MAX_ATTEMPTS)
-        OUTBOX_ERRORS.inc()
-        _mark(node_index, row_id, "pending", attempts, next_attempt_at,
-              str(exc))
+        _retry(node_index, row_id, attempts, str(exc))
         return 0
 
     _mark(node_index, row_id, "sent", attempts, 0, "")
@@ -149,11 +167,23 @@ def process_pending(node_index: int, limit: int = 50) -> int:
             # недоступны, цикл main обработает следующий узел.
             OUTBOX_ERRORS.inc()
             raise
-        except Exception:
-            # Неожиданная ошибка одной строки не должна ронять пачку.
-            OUTBOX_ERRORS.inc()
+        except Exception as exc:
+            # Неожиданная ошибка одной строки не должна ронять пачку и не
+            # должна крутиться hot-loop: attempts+1 и backoff, как у retry.
             logger.exception("outbox %s/%s: неожиданная ошибка",
                              node_index, row.get("id"))
+            row_id = int(row.get("id", 0))
+            attempts = int(row.get("attempts", 0)) + 1
+            error = f"unexpected: {exc}"
+            try:
+                if attempts >= COUNTER_RELAY_MAX_ATTEMPTS:
+                    _fail(node_index, row_id, attempts, error)
+                else:
+                    _retry(node_index, row_id, attempts, error)
+            except Exception:
+                logger.exception(
+                    "outbox %s/%s: не удалось запланировать повтор",
+                    node_index, row_id)
     return processed
 
 

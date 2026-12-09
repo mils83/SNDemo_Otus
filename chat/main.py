@@ -12,14 +12,14 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, generate_latest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import counter_client
 import dialogs
 from auth import ALGORITHM, SECRET_KEY
 from chat import store
 from chat.store import BackendUnavailable
-from counter_client import CounterUnavailable
+from counter_client import CounterRejected, CounterUnavailable
 from database import get_db_connection, put_db_connection
 from request_id import RequestIdMiddleware
 
@@ -42,7 +42,7 @@ class MessageCreate(BaseModel):
 
 
 class ReadRequest(BaseModel):
-    last_read_id: int | None = None
+    last_read_id: int | None = Field(default=None, ge=0)
 
 
 def get_current_user_id(token: str = Depends(oauth2_scheme)) -> int:
@@ -160,7 +160,9 @@ def _unread_from_counter(key: str, fallback) -> dict:
     """
     try:
         payload = counter_client.get_one("unread", key)
-    except CounterUnavailable:
+    except (CounterUnavailable, CounterRejected):
+        # counter недоступен или отклонил чтение (401/403/429/4xx): для
+        # пользователя это деградация к фактическому подсчёту, не 500.
         try:
             actual = fallback()
         except BackendUnavailable:
