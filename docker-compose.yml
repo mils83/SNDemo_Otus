@@ -219,9 +219,9 @@ services:
       # Общий с монолитом секрет: токены выписывает app, проверяет chat.
       JWT_SECRET: ${JWT_SECRET:-super-secret-key-change-in-production}
       # Сервис счётчиков: недоступность counter не блокирует приём сообщений
-      # (outbox/fallback), поэтому зависимость только service_started.
+      # (outbox/fallback), поэтому counter нет в depends_on.
       COUNTER_URL: http://counter:8000
-      COUNTER_API_TOKEN: counter-internal-token
+      COUNTER_API_TOKEN: ${COUNTER_API_TOKEN:-counter-internal-token}
       COUNTER_TIMEOUT: 1
     ports:
       - "8100-8102:8000"
@@ -241,9 +241,6 @@ services:
         condition: service_healthy
       tarantool-2:
         condition: service_healthy
-      # Счётчики: chat стартует и при лежащем counter (outbox/fallback).
-      counter:
-        condition: service_started
 
   # --- Сервис счётчиков (ДЗ «Сервис счётчиков») ---------------------------
   # Отдельные БД и кэш: схема/ключи не пересекаются с социальной сетью,
@@ -297,7 +294,7 @@ services:
       COUNTER_REDIS_URL: redis://counter-redis:6379/0
       COUNTER_CACHE_TTL: 300
       # Лабораторный статический service token; в проде — секреты/mTLS.
-      COUNTER_API_TOKEN: counter-internal-token
+      COUNTER_API_TOKEN: ${COUNTER_API_TOKEN:-counter-internal-token}
     volumes:
       # tests — rw, чтобы pytest писал кэш; scripts — только чтение.
       - ./tests:/app/tests
@@ -311,8 +308,10 @@ services:
     depends_on:
       counter-db:
         condition: service_healthy
+      # Кэш опционален: counter поднимается и при остановленном Redis,
+      # чтения пойдут в PostgreSQL через circuit breaker.
       counter-redis:
-        condition: service_healthy
+        condition: service_started
 
   # Relay outbox → counter: отдельный процесс, один экземпляр. Падение узла
   # Tarantool не останавливает цикл — он пропускает узел и идёт дальше;
@@ -333,8 +332,6 @@ services:
         condition: service_healthy
       tarantool-2:
         condition: service_healthy
-      counter:
-        condition: service_started
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9101/metrics', timeout=3)"]
       interval: 5s
@@ -416,7 +413,7 @@ services:
       JWT_SECRET: ${JWT_SECRET:-super-secret-key-change-in-production}
       # Сервис счётчиков: best-effort вызовы, без жёсткой зависимости.
       COUNTER_URL: http://counter:8000
-      COUNTER_API_TOKEN: counter-internal-token
+      COUNTER_API_TOKEN: ${COUNTER_API_TOKEN:-counter-internal-token}
       COUNTER_TIMEOUT: 1
     volumes:
       # Скрипты и тесты ДЗ живут рядом с кодом и запускаются в контейнере:
@@ -446,8 +443,6 @@ services:
       - ./fault-tolerance/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     depends_on:
       app:
-        condition: service_started
-      counter:
         condition: service_started
 
   worker:
@@ -543,7 +538,6 @@ services:
       - rabbitmq
       - app
       - chat
-      - counter
       - worker
       - ws
 
