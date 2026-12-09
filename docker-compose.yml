@@ -311,6 +311,34 @@ services:
       counter-redis:
         condition: service_healthy
 
+  # Relay outbox → counter: отдельный процесс, один экземпляр. Падение узла
+  # Tarantool не останавливает цикл — он пропускает узел и идёт дальше;
+  # недоставленные строки остаются pending и переотправляются после рестарта.
+  counter-relay:
+    build: .
+    command: ["python", "-m", "chat.relay"]
+    environment:
+      TARANTOOL_NODES: tarantool-1:3301,tarantool-2:3301
+      TARANTOOL_USER: dialog
+      TARANTOOL_PASSWORD: dialog
+      COUNTER_URL: http://counter:8000
+      COUNTER_API_TOKEN: ${COUNTER_API_TOKEN:-counter-internal-token}
+      COUNTER_TIMEOUT: "2"
+      COUNTER_RELAY_MAX_ATTEMPTS: "20"
+    depends_on:
+      tarantool-1:
+        condition: service_healthy
+      tarantool-2:
+        condition: service_healthy
+      counter:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9101/metrics', timeout=3)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
   # Совместимость, НЕ база: psql-клиент к координатору для старых команд вида
   # `docker compose exec db psql ...` и `docker exec social_db psql ...`.
   # Реальная база — coordinator. Портов и volume у сервиса нет.
