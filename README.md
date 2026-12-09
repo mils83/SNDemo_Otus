@@ -13,7 +13,8 @@
 ### Стек в Docker
 
 Команды выполняются из корня проекта. Основной стек — Citus (координатор и два
-воркера), Redis, RabbitMQ, API, чат-сервис, два узла Tarantool, воркер ленты и
+воркера), Redis, RabbitMQ, API, чат-сервис, сервис счётчиков с отдельными
+`counter-db`/`counter-redis` и relay, два узла Tarantool, воркер ленты и
 WebSocket-сервис. Prometheus и Grafana подключаются профилем `monitoring`:
 
 ```bash
@@ -27,11 +28,15 @@ docker compose --profile monitoring up -d --build
 | Сервис | Адрес (локально) | Назначение |
 | --- | --- | --- |
 | app (REST API) | внутри сети `app:8000`; снаружи — через nginx `http://localhost:8080` | FastAPI, Swagger UI `/docs`; пользователи, друзья, посты, лента. Портов не публикует: при `--scale app=N` доступен только через nginx |
-| nginx | http://localhost:8080 | единая точка входа в app: балансировка инстансов, retry, заголовок `X-Upstream` |
+| nginx | http://localhost:8080 (app), http://localhost:8081 (counter) | единая точка входа: балансировка инстансов app и counter, retry, заголовок `X-Upstream` |
 | haproxy | stats http://localhost:8404/stats; внутри сети `haproxy:5432` (rw) и `haproxy:5433` (ro) | единая точка входа в БД для app: запись в координатор, чтение с реплик |
 | coordinator-replica-1 | внутри сети `coordinator-replica-1:5432` | потоковый стендбай координатора (только чтение) |
 | coordinator-replica-2 | внутри сети `coordinator-replica-2:5432` | потоковый стендбай координатора (только чтение) |
 | chat (v1 API) | http://localhost:8100 | чат-сервис, Swagger UI `/docs`; при `--scale chat=N` — порты 8100-8102 |
+| counter | http://localhost:8081 (через nginx; service token) | generic-сервис счётчиков; сам host-портов не публикует |
+| counter-db | внутри сети `counter-db:5432` | отдельный PostgreSQL счётчиков: `counters`, `counter_commands`; host-портов нет |
+| counter-redis | внутри сети `counter-redis:6379` | кэш чтений счётчиков, без persistence; host-портов нет |
+| counter-relay | внутри сети, metrics `counter-relay:9101` | доставка outbox чата в counter; host-портов нет |
 | coordinator | localhost:5432 | координатор Citus; `users/friends/posts`; `messages` — baseline для `DIALOGS_BACKEND=postgres` |
 | tarantool-1 | localhost:3301 | первый шард хранилища сообщений |
 | tarantool-2 | localhost:3302 | второй шард хранилища сообщений |
@@ -41,15 +46,17 @@ docker compose --profile monitoring up -d --build
 | prometheus | http://localhost:9090 | метрики Citus, RabbitMQ, API, чата, воркера и WS |
 | grafana | http://localhost:3000 (admin/admin) | дашборды «Citus cluster», «Online feed» и «Chat service» |
 
-Внутри compose-сети чат-сервис доступен как `http://chat:8000`, узлы Tarantool — как
-`tarantool-1:3301` и `tarantool-2:3301`.
+Внутри compose-сети чат-сервис доступен как `http://chat:8000`, counter — как
+`http://counter:8000`, узлы Tarantool — как `tarantool-1:3301` и `tarantool-2:3301`.
 
-Внешний вход в API — только `http://localhost:8080` (nginx); `app` портов не
+Внешний вход в API монолита — только `http://localhost:8080` (nginx); `app` портов не
 публикует. Внутри контейнера `app` приложение по-прежнему слушает
 `localhost:8000` (это сам app), поэтому `docker compose exec app ...`, тесты и
 скрипты, запускаемые внутри контейнера, используют 8000. Адрес
 `http://localhost:8000` в примерах прошлых разделов — исторический (когда app
 публиковал порт); снаружи вместо него используйте `http://localhost:8080`.
+API сервиса счётчиков публикуется отдельным listener-ом nginx `:8081` — см. раздел
+«ДЗ „Сервис счётчиков“».
 
 `monitoring/prometheus.yml` смонтирован файлом. Если конфиг менялся, одного
 `docker compose up -d` недостаточно: контейнер сохраняет старый inode и продолжает
@@ -695,6 +702,234 @@ docker compose exec -T coordinator psql -U postgres -d social_network \
 Лабораторные упрощения: HAProxy 2.9 уже EOL (в проде — LTS-ветка), stats
 `:8404` открыт без авторизации, а `X-Upstream` раскрывает внутренние адреса
 инстансов. В проде stats закрывают auth/сетью, заголовок убирают.
+
+## ДЗ «Сервис счётчиков»
+
+Сервис `counter` — отдельный generic-сервис целочисленных счётчиков. Он не знает
+домена: счётчик — это пара `(namespace, key)` и значение, а смысл ключей задают
+производители (чат — `unread:{user}:{dialog}`, `unread:{user}:total`, монолит —
+`posts:{user}`). Консистентность с источниками истины обеспечивает оркестрированная
+SAGA: чат пишет сообщение и событие в Tarantool одной локальной транзакцией,
+`counter-relay` доставляет событие в counter, а `reconcile_counters.py` чинит
+расхождения. Подробности и замеры — в [отчёте](docs/reports/report_counters.md).
+
+Сервис `counter` сам host-портов не публикует: снаружи он доступен только через Nginx
+`http://localhost:8081` с заголовком `X-Service-Token`. `counter-db` и
+`counter-redis` тоже не публикуют портов, а `counter-relay` отдаёт только метрики
+`:9101` внутри compose-сети.
+
+| Сервис | Адрес (локально) | Назначение |
+| --- | --- | --- |
+| counter | http://localhost:8081 (через nginx) | API счётчиков; нужен `X-Service-Token` |
+| counter-db | без host-портов, `counter-db:5432` внутри сети | PostgreSQL `counters` + журнал `counter_commands`; креды `counter/counter` |
+| counter-redis | без host-портов, `counter-redis:6379` внутри сети | кэш чтений, без persistence |
+| counter-relay | без host-портов, metrics `counter-relay:9101` | доставка `counter_outbox` из Tarantool в counter |
+
+Запуск — как у основного стека:
+
+```bash
+docker compose up -d --build
+docker compose ps
+```
+
+Сквозная проверка (7 сценариев: send→unread→read, идемпотентность, регистр,
+batch/листинг/401, posts ±1, reconciliation, health через Nginx):
+
+```bash
+docker compose exec -T app python scripts/verify_counters.py
+```
+
+### API
+
+Все `/v1`-запросы требуют service token, `/healthz` и `/metrics` открыты. Внутри
+контейнера `app` сервис доступен как `http://counter:8000`, но для пользователя
+примеры ниже идут через Nginx на `localhost:8081`.
+
+```bash
+TOKEN=counter-internal-token
+
+curl -s http://localhost:8081/healthz
+# {"status":"ok"}
+
+curl -s -H "X-Service-Token: $TOKEN" \
+  http://localhost:8081/v1/counters/demo/user42
+# отсутствующий счётчик: {"namespace":"demo","key":"user42","value":0,"version":0,"exists":false}
+
+# batch apply: все операции одной команды атомарны
+curl -s -X POST http://localhost:8081/v1/counters/apply \
+  -H "X-Service-Token: $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"idempotency_key":"demo-apply-1","operations":[{"namespace":"demo","key":"User42","delta":1}]}'
+# {"results":[{"namespace":"demo","key":"user42","value":1,"version":1,"exists":true}]}
+
+# повтор с тем же idempotency_key значение не удваивает
+curl -s -X POST http://localhost:8081/v1/counters/apply \
+  -H "X-Service-Token: $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"idempotency_key":"demo-apply-1","operations":[{"namespace":"demo","key":"User42","delta":1}]}'
+
+# чтение одного, batch и листинг по prefix
+curl -s -H "X-Service-Token: $TOKEN" \
+  http://localhost:8081/v1/counters/demo/USER42
+curl -s -H "X-Service-Token: $TOKEN" \
+  "http://localhost:8081/v1/counters?namespace=demo&keys=user42,missing"
+curl -s -H "X-Service-Token: $TOKEN" \
+  "http://localhost:8081/v1/counters?namespace=demo&prefix=user"
+
+# increment — обёртка над apply для одного ключа
+curl -s -X POST http://localhost:8081/v1/counters/demo/user42/increment \
+  -H "X-Service-Token: $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"delta":1,"idempotency_key":"demo-inc-1"}'
+```
+
+Ключи счётчиков регистронезависимы: `User42`, `user42` и `USER42` — один счётчик,
+в ответе всегда канонический `user42`. `namespace` — только нижний регистр.
+Отсутствующий ключ возвращается с `value=0` и `exists=false`; `409` — конфликт
+идемпотентности/`expected_version`, `422` — невалидные параметры, `503` —
+недоступна `counter-db`.
+
+### Чат: send → unread → read → total
+
+Понадобятся два пользователя. `A_ID`/`B_ID` — id из ответа `/user/register`,
+`TOKEN_A`/`TOKEN_B` — `access_token` из `/login` (см. раздел «API v1» выше).
+Сообщения идут через чат на `localhost:8100`, счётчики обновляет relay.
+
+```bash
+# A отправляет B три сообщения
+for i in 1 2 3; do
+  curl -s -X POST http://localhost:8100/v1/dialogs/$B_ID/messages \
+    -H "Authorization: Bearer $TOKEN_A" -H 'Content-Type: application/json' \
+    -d "{\"text\":\"counter-$i\"}"
+done
+sleep 1  # relay доставляет outbox асинхронно
+
+# B: непрочитанные в диалоге с A и суммарно
+curl -s http://localhost:8100/v1/dialogs/$A_ID/unread \
+  -H "Authorization: Bearer $TOKEN_B"
+# {"unread":3,"source":"counter"}
+curl -s http://localhost:8100/v1/users/me/unread \
+  -H "Authorization: Bearer $TOKEN_B"
+# {"unread":3,"source":"counter"}
+
+# B отмечает диалог прочитанным; декременты уедут через outbox/relay
+curl -s -X POST http://localhost:8100/v1/dialogs/$A_ID/read \
+  -H "Authorization: Bearer $TOKEN_B"
+# {"last_read_id":...,"marked":3,"outbox_id":...}
+
+sleep 1
+curl -s http://localhost:8100/v1/dialogs/$A_ID/unread \
+  -H "Authorization: Bearer $TOKEN_B"
+# {"unread":0,"source":"counter"}
+```
+
+Если counter недоступен, `unread`/`total` считаются фактически по Tarantool и
+возвращают `"source":"actual"`; после старта counter и relay значения сходятся
+обратно на `"source":"counter"`. Повторный `read` того же диапазона даёт
+`marked=0` и не уменьшает счётчик дважды.
+
+### Нагрузка
+
+Скрипт запускается внутри контейнера `app`, где доступны `http://nginx:8081`,
+`http://counter:8000` и `http://chat:8000`. Профиль по умолчанию — 90% batch-чтений
+и 10% apply, 16 потоков, 90 секунд:
+
+```bash
+docker compose exec app python scripts/counter_load.py \
+  --base-url http://nginx:8081 --seconds 90 --threads 16 \
+  --out scripts/data/counter_load.csv
+```
+
+Рядом с CSV пишется `counter_load.summary.json` (RPS, p50/p95, errors, cache hit
+ratio, распределение `X-Upstream`). Exit code 0 только при `errors == 0`; при
+`worker_failures > 0` или нулевом числе запросов скрипт завершается с ошибкой.
+
+### Сверка и отображение
+
+```bash
+# счётчики пользователя: unread total, каждый диалог, posts
+docker compose exec app python scripts/show_counters.py --user-id 5
+
+# сверка unread: по умолчанию ждёт опустошения counter_outbox (до 30 с)
+docker compose exec app python scripts/reconcile_counters.py \
+  --namespace unread --user-id 5
+
+# починка расхождений через PUT с expected_version
+docker compose exec app python scripts/reconcile_counters.py \
+  --namespace unread --user-id 5 --fix
+
+# посты: сравнение с COUNT(*) из Citus, --all — все авторы
+docker compose exec app python scripts/reconcile_counters.py \
+  --namespace posts --all --fix
+```
+
+Без `--fix` скрипт печатает `checked/drifted/fixed/remaining` и завершается с кодом
+1, если drift остался. Для unread перед сверкой нужно раздренировать outbox
+(скрипт делает это сам; `--no-wait` — только аварийный ручной режим). Для posts
+выдерживается пауза `--settle-seconds`, чтобы не перезаписать значение, пока
+best-effort вызов ещё летит.
+
+### Chaos-сценарии
+
+```bash
+# TOKEN и B_ID — из разделов «API» и «Чат»; при новой сессии задайте их снова.
+TOKEN=counter-internal-token
+
+# 1. Три реплики counter; во время нагрузки (30 с) убить одну реплику.
+#    Nginx повторит запрос на живую, errors останутся нулевыми.
+docker compose up -d --scale counter=3 counter
+docker compose exec app python scripts/counter_load.py \
+  --base-url http://nginx:8081 --seconds 30 --threads 16 \
+  --out scripts/data/chaos1.csv
+# в другом терминале через ~8 с после старта нагрузки:
+docker kill -s KILL social-counter-1
+docker compose up -d --scale counter=1 counter
+
+# 2. Redis down: чтения уходят в PostgreSQL, сервис не отвечает 503.
+docker compose stop counter-redis
+docker compose exec app python scripts/counter_load.py \
+  --base-url http://nginx:8081 --seconds 30 --threads 16 \
+  --out scripts/data/chaos2.csv
+docker compose start counter-redis
+
+# 3. counter и relay остановлены: сообщения копятся в outbox и Tarantool.
+docker compose stop counter counter-relay
+# отправьте 5 сообщений командами из раздела «Чат»: unread/total вернут
+# source=actual, counter_outbox pending=5
+docker compose start counter counter-relay
+# после доставки: unread/total -> source=counter, pending=0
+
+# 4. Порча счётчика и починка сверкой.
+curl -s -X PUT http://localhost:8081/v1/counters/unread/$B_ID:total \
+  -H "X-Service-Token: $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"value":4242,"idempotency_key":"chaos4-corrupt-1"}'
+docker compose exec app python scripts/reconcile_counters.py \
+  --namespace unread --user-id $B_ID          # drift, exit 1
+docker compose exec app python scripts/reconcile_counters.py \
+  --namespace unread --user-id $B_ID --fix    # remaining=0
+```
+
+### Ограничения и лабораторные упрощения
+
+- Гарантия — eventual consistency: счётчик может отставать на время retry relay
+  или до запуска сверки; при гонке read/send возможен временный отрицательный
+  unread, UI показывает `max(0, value)`.
+- `counter-relay` — один экземпляр; несколько требуют партиционирования outbox или
+  лизов.
+- История сообщений при внедрении считается прочитанной (`read_state` стартует с
+  максимума id в диалоге) — это правило стенда, а не продуктовое требование.
+- Posts обновляются best-effort: при сбое counter между коммитом поста и вызовом
+  расхождение чинится только сверкой.
+- `counter_commands` (журнал идемпотентности) не чистится; в production нужны
+  retention/партиционирование.
+- Auth лабораторный: статический `X-Service-Token` (`counter-internal-token`) и
+  креды `counter/counter`; в production нужны секреты, mTLS и network policy.
+- `counter-redis` без persistence: потеря кэша не теряет данные, только прогревает
+  его заново.
+- Cache-метрики при `--scale counter>1` приблизительны: `/metrics` через Nginx
+  читает случайную реплику.
+- После `docker kill` возможен короткий 502, пока Nginx обновляет resolver;
+  клиентский retry его поглощает.
+- При исчерпании пула `counter-db` запрос ждёт соединение до 5 секунд, поэтому
+  p95 растёт; при длительной перегрузке возможен 503 по deadline.
+- При `DIALOGS_BACKEND=postgres` новые read/unread-эндпоинты чата отвечают 501.
 
 ## Тестирование через Postman
 
