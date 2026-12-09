@@ -238,6 +238,21 @@ def test_duplicate_replay_does_not_cache_stale_result(monkeypatch):
     assert current["version"] == second["results"][0]["version"]
 
 
+def test_get_one_fresh_bypasses_cache(monkeypatch):
+    """use_cache=False читает PostgreSQL и не заполняет кэш."""
+    _, fake_cache = _install_fake_store(monkeypatch)
+
+    store.apply(
+        [{"namespace": "unread", "key": "user42", "delta": 5}], "seed"
+    )
+    fake_cache.data.clear()
+
+    fresh = store.get_one("unread", "user42", use_cache=False)
+
+    assert fresh["value"] == 5
+    assert fake_cache.data == {}
+
+
 def test_set_value_replay_does_not_cache_stale_result(monkeypatch):
     """Повтор set_value также не пишет старый ответ в опустевший кэш."""
     _, fake_cache = _install_fake_store(monkeypatch)

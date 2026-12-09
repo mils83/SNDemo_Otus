@@ -50,14 +50,14 @@ class FakeStore:
             raise self.apply_error
         return self.apply_result
 
-    def get_one(self, namespace, key):
-        self.calls.append(("get_one", namespace, key))
+    def get_one(self, namespace, key, use_cache=True):
+        self.calls.append(("get_one", namespace, key, use_cache))
         if self.get_one_error is not None:
             raise self.get_one_error
         return self.get_one_result
 
-    def get_many(self, namespace, keys):
-        self.calls.append(("get_many", namespace, list(keys)))
+    def get_many(self, namespace, keys, use_cache=True):
+        self.calls.append(("get_many", namespace, list(keys), use_cache))
         if self.get_many_error is not None:
             raise self.get_many_error
         if self.get_many_result is not None:
@@ -202,6 +202,22 @@ def test_apply_idempotency_conflict_409(client, fake_store):
     assert r.status_code == 409
 
 
+def test_apply_rejects_more_than_1000_operations(client, fake_store):
+    operations = [
+        {"namespace": "unread", "key": f"k{i}", "delta": 1}
+        for i in range(1001)
+    ]
+
+    r = client.post(
+        "/v1/counters/apply",
+        headers=TOKEN,
+        json={"idempotency_key": "cmd-1", "operations": operations},
+    )
+
+    assert r.status_code == 422
+    assert fake_store.calls == []
+
+
 def test_apply_invalid_key_422(client, fake_store):
     r = client.post(
         "/v1/counters/apply",
@@ -229,7 +245,7 @@ def test_get_many_normalizes_keys(client, fake_store):
 
     assert r.status_code == 200
     assert fake_store.calls == [
-        ("get_many", "unread", ["user42", "user42"]),
+        ("get_many", "unread", ["user42", "user42"], True),
     ]
     assert [item["key"] for item in r.json()["items"]] == ["user42", "user42"]
 
@@ -297,7 +313,25 @@ def test_get_one_normalizes_path(client, fake_store):
 
     assert r.status_code == 200
     assert r.json() == COUNTER
-    assert fake_store.calls == [("get_one", "unread", "user42")]
+    assert fake_store.calls == [("get_one", "unread", "user42", True)]
+
+
+def test_get_one_fresh_bypasses_cache(client, fake_store):
+    r = client.get("/v1/counters/unread/User42", headers=TOKEN, params={"fresh": 1})
+
+    assert r.status_code == 200
+    assert fake_store.calls == [("get_one", "unread", "user42", False)]
+
+
+def test_get_many_fresh_bypasses_cache(client, fake_store):
+    r = client.get(
+        "/v1/counters",
+        headers=TOKEN,
+        params={"namespace": "unread", "keys": "User42", "fresh": 1},
+    )
+
+    assert r.status_code == 200
+    assert fake_store.calls == [("get_many", "unread", ["user42"], False)]
 
 
 def test_get_one_db_unavailable_503(client, fake_store):

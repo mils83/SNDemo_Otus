@@ -67,6 +67,34 @@ def test_get_many_joins_keys_with_comma(monkeypatch):
     assert seen["keys"] == "User42,user43"
 
 
+def test_get_one_fresh_passes_query(monkeypatch):
+    seen = {}
+
+    def handler(request):
+        seen["fresh"] = request.url.params.get("fresh")
+        return httpx.Response(200, json=COUNTER)
+
+    _use_transport(monkeypatch, handler)
+
+    counter_client.get_one("unread", "user42", fresh=True)
+
+    assert seen["fresh"] == "1"
+
+
+def test_get_one_default_does_not_send_fresh(monkeypatch):
+    seen = {}
+
+    def handler(request):
+        seen["fresh"] = request.url.params.get("fresh")
+        return httpx.Response(200, json=COUNTER)
+
+    _use_transport(monkeypatch, handler)
+
+    counter_client.get_one("unread", "user42")
+
+    assert seen["fresh"] is None
+
+
 def test_get_one_returns_counter(monkeypatch):
     seen = {}
 
@@ -80,6 +108,21 @@ def test_get_one_returns_counter(monkeypatch):
 
     assert result == COUNTER
     assert seen["path"] == "/v1/counters/unread/User42"
+
+
+def test_get_many_fresh_passes_query(monkeypatch):
+    seen = {}
+
+    def handler(request):
+        seen["keys"] = request.url.params.get("keys")
+        seen["fresh"] = request.url.params.get("fresh")
+        return httpx.Response(200, json={"items": []})
+
+    _use_transport(monkeypatch, handler)
+
+    counter_client.get_many("unread", ["a"], fresh=True)
+
+    assert seen == {"keys": "a", "fresh": "1"}
 
 
 def test_list_counters_passes_prefix(monkeypatch):

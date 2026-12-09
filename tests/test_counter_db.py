@@ -23,6 +23,28 @@ class FakePool:
         return result
 
 
+def test_pool_uses_connect_and_statement_timeouts(monkeypatch):
+    """Пул получает connect_timeout и statement_timeout из env-констант."""
+    captured = {}
+
+    class FakePool:
+        def __init__(self, *args, **kwargs):
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(db, "_pool", None)
+    monkeypatch.setattr(db, "ThreadedConnectionPool", FakePool)
+    monkeypatch.setattr(db, "COUNTER_DB_CONNECT_TIMEOUT", 2)
+    monkeypatch.setattr(db, "COUNTER_DB_STATEMENT_TIMEOUT_MS", 5000)
+
+    pool = db._get_pool()
+
+    assert isinstance(pool, FakePool)
+    assert captured["kwargs"]["connect_timeout"] == 2
+    assert captured["kwargs"]["options"] == "-c statement_timeout=5000"
+    assert captured["kwargs"]["cursor_factory"] is not None
+
+
 def test_checkout_waits_for_free_connection(monkeypatch):
     """Первый PoolError, затем свободное соединение — вернуть его."""
     sentinel = object()

@@ -33,6 +33,14 @@ COUNTER_DB_CHECKOUT_TIMEOUT = max(
     0.0, float(os.getenv("COUNTER_DB_CHECKOUT_TIMEOUT", "5.0")))
 COUNTER_DB_CHECKOUT_PAUSE = max(
     0.001, float(os.getenv("COUNTER_DB_CHECKOUT_PAUSE", "0.02")))
+# Таймауты защищают сервис от зависших соединений: connect_timeout ограничивает
+# установку TCP/аутентификацию, statement_timeout — время SQL на стороне БД.
+# HTTP-клиент производителя ограничен COUNTER_TIMEOUT=2 с и повторит команду,
+# а statement_timeout не даёт запросу удерживать соединение пула бесконечно.
+COUNTER_DB_CONNECT_TIMEOUT = max(
+    1, int(os.getenv("COUNTER_DB_CONNECT_TIMEOUT", "2")))
+COUNTER_DB_STATEMENT_TIMEOUT_MS = max(
+    1, int(os.getenv("COUNTER_DB_STATEMENT_TIMEOUT_MS", "5000")))
 
 
 class CounterDBUnavailable(Exception):
@@ -60,6 +68,11 @@ def _get_pool() -> ThreadedConnectionPool:
                         dbname=COUNTER_DB_NAME,
                         user=COUNTER_DB_USER,
                         password=COUNTER_DB_PASSWORD,
+                        connect_timeout=COUNTER_DB_CONNECT_TIMEOUT,
+                        options=(
+                            "-c statement_timeout="
+                            f"{COUNTER_DB_STATEMENT_TIMEOUT_MS}"
+                        ),
                         cursor_factory=psycopg2.extras.RealDictCursor,
                     )
                 except (psycopg2.Error, PoolError) as exc:

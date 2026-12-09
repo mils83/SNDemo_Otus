@@ -97,18 +97,24 @@ def apply(operations: list[dict], idempotency_key: str) -> dict:
     )
 
 
-def get_one(namespace: str, key: str) -> dict:
-    """Одно значение: GET /v1/counters/{namespace}/{key}."""
-    return _request("GET", _counter_path(namespace, key))
+def get_one(namespace: str, key: str, fresh: bool = False) -> dict:
+    """Одно значение: GET /v1/counters/{namespace}/{key}.
+
+    fresh=True — обойти Redis и прочитать PostgreSQL (reconciliation).
+    """
+    params = {"fresh": 1} if fresh else None
+    return _request("GET", _counter_path(namespace, key), params=params)
 
 
-def get_many(namespace: str, keys) -> list[dict]:
-    """Batch-чтение: keys собираются в один параметр через запятую."""
-    payload = _request(
-        "GET",
-        "/v1/counters",
-        params={"namespace": namespace, "keys": ",".join(keys)},
-    )
+def get_many(namespace: str, keys, fresh: bool = False) -> list[dict]:
+    """Batch-чтение: keys собираются в один параметр через запятую.
+
+    fresh=True — обойти Redis и прочитать PostgreSQL (reconciliation).
+    """
+    params = {"namespace": namespace, "keys": ",".join(keys)}
+    if fresh:
+        params["fresh"] = 1
+    payload = _request("GET", "/v1/counters", params=params)
     items = payload.get("items")
     if not isinstance(items, list):
         raise CounterUnavailable("counter service вернул не список items")

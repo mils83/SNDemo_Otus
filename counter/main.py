@@ -76,7 +76,7 @@ class Operation(BaseModel):
 
 class ApplyRequest(BaseModel):
     idempotency_key: str = Field(min_length=1, max_length=128)
-    operations: list[Operation] = Field(min_length=1)
+    operations: list[Operation] = Field(min_length=1, max_length=1000)
 
 
 class IncrementRequest(BaseModel):
@@ -181,8 +181,12 @@ def get_counters(
     keys: str | None = Query(None),
     prefix: str | None = Query(None),
     limit: int = Query(1000, ge=1, le=1000),
+    fresh: bool = Query(False),
 ):
-    """Batch-чтение по keys или листинг по prefix — ровно один селектор."""
+    """Batch-чтение по keys или листинг по prefix — ровно один селектор.
+
+    fresh=true обходит Redis и читает PostgreSQL (reconciliation).
+    """
     if (keys is None) == (prefix is None):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -201,7 +205,9 @@ def get_counters(
             _normalize(store.normalize_key, key) for key in raw_keys
         ]
         items = _store_call(
-            lambda: store.get_many(canonical_namespace, canonical_keys)
+            lambda: store.get_many(
+                canonical_namespace, canonical_keys, use_cache=not fresh
+            )
         )
         return {"items": items}
 
@@ -256,12 +262,16 @@ def set_counter(namespace: str, key: str, body: SetRequest):
 
 
 @router.get("/counters/{namespace}/{key}", name="get")
-def get_counter(namespace: str, key: str):
-    """Одно значение; отсутствующий счётчик — value=0, exists=false."""
+def get_counter(
+    namespace: str, key: str, fresh: bool = Query(False)
+):
+    """Одно значение; fresh=true обходит кэш; отсутствующий — value=0."""
     canonical_namespace = _normalize(store.normalize_namespace, namespace)
     canonical_key = _normalize(store.normalize_key, key)
     return _store_call(
-        lambda: store.get_one(canonical_namespace, canonical_key)
+        lambda: store.get_one(
+            canonical_namespace, canonical_key, use_cache=not fresh
+        )
     )
 
 

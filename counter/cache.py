@@ -4,7 +4,9 @@
 Ключ — counter:{namespace}:{key}, значение — hash {value, version}.
 Все операции best-effort: RedisError логируется и не выходит наружу.
 При отказе Redis включается circuit breaker на 5 секунд — чтения уходят
-в PostgreSQL, сервис не отвечает 503 (дизайн, раздел 8).
+в PostgreSQL, сервис не отвечает 503 (дизайн, раздел 8). Ключи, которые
+могли остаться stale (сбой заполнения или открытый breaker), запоминаются
+и удаляются одним batch DEL при первой операции после закрытия breaker.
 """
 import logging
 import os
@@ -27,6 +29,12 @@ _redis_lock = threading.Lock()
 
 _breaker_until = 0.0
 _breaker_lock = threading.Lock()
+
+# Ключи, которые могли остаться stale после отказа Redis: заполнение не
+# удалось или breaker был открыт. При следующей операции после закрытия
+# breaker удаляются одним batch DEL до чтения.
+_dirty_keys: set[str] = set()
+_dirty_lock = threading.Lock()
 
 # Метрики на default registry: counter.main отдаёт их через /metrics.
 _hits = Counter("counter_cache_hits", "Попадания в Redis-кэш счётчиков")
@@ -82,6 +90,44 @@ def _on_failure(op: str, exc: Exception) -> None:
     )
 
 
+def _mark_dirty(redis_keys) -> None:
+    """Запомнить ключи для batch-удаления после восстановления Redis."""
+    keys = [key for key in redis_keys if key]
+    if not keys:
+        return
+    with _dirty_lock:
+        _dirty_keys.update(keys)
+
+
+def _flush_dirty() -> None:
+    """Удалить накопленные stale-ключи одним DEL (breaker уже закрыт)."""
+    with _dirty_lock:
+        if not _dirty_keys:
+            return
+        keys = list(_dirty_keys)
+    try:
+        get_redis().delete(*keys)
+    except redis.RedisError as exc:
+        _on_failure("flush_dirty", exc)
+        return
+    with _dirty_lock:
+        _dirty_keys.difference_update(keys)
+    logger.info("кэш: удалено stale-ключей после сбоя Redis: %d", len(keys))
+
+
+def _ready(redis_keys) -> bool:
+    """Можно ли трогать Redis: закрыть breaker, снять dirty, проверить снова."""
+    if _breaker_open():
+        _mark_dirty(redis_keys)
+        return False
+    _flush_dirty()
+    if _breaker_open():
+        # Удаление dirty-ключей снова упало: breaker открыт, ключи остались.
+        _mark_dirty(redis_keys)
+        return False
+    return True
+
+
 def _parse(raw) -> dict | None:
     """HMGET [value, version] -> dict; неполный/битый ответ считаем промахом."""
     if not raw or len(raw) < 2:
@@ -97,10 +143,11 @@ def _parse(raw) -> dict | None:
 
 def get_one(namespace: str, key: str) -> dict | None:
     """Прочитать счётчик из кэша; промах/отказ Redis — None."""
-    if _breaker_open():
+    redis_key = _cache_key(namespace, key)
+    if not _ready([redis_key]):
         return None
     try:
-        raw = get_redis().hmget(_cache_key(namespace, key), "value", "version")
+        raw = get_redis().hmget(redis_key, "value", "version")
     except redis.RedisError as exc:
         _on_failure("get_one", exc)
         return None
@@ -115,7 +162,10 @@ def get_one(namespace: str, key: str) -> dict | None:
 def get_many(namespace: str, keys) -> dict:
     """Пакетное чтение pipeline-ом: {key: {value, version}} только по попаданиям."""
     keys = list(keys)
-    if not keys or _breaker_open():
+    if not keys:
+        return {}
+    redis_keys = [_cache_key(namespace, key) for key in keys]
+    if not _ready(redis_keys):
         return {}
     try:
         pipe = get_redis().pipeline(transaction=False)
@@ -139,25 +189,28 @@ def get_many(namespace: str, keys) -> dict:
 
 def set_one(namespace: str, key: str, value: int, version: int) -> None:
     """Записать счётчик versioned-Lua (старая версия не перетирает новую)."""
-    if _breaker_open():
-        return
     redis_key = _cache_key(namespace, key)
+    if not _ready([redis_key]):
+        return
     try:
         get_redis().register_script(_FILL_LUA)(
             keys=[redis_key],
             args=[value, version, COUNTER_CACHE_TTL],
         )
     except redis.RedisError as exc:
-        # Если заполнение не удалось, ключ инвалидируется, чтобы следующее
-        # чтение подняло значение из БД, а не отдало stale из кэша.
-        _delete_quietly(redis_key)
+        # Breaker открываем до cleanup: следующий успешный cache-op удалит
+        # ключ одним batch DEL, пока TTL не отдал stale-значение.
         _on_failure("set_one", exc)
+        _mark_dirty([redis_key])
 
 
 def set_many(namespace: str, items) -> None:
     """Пакетное versioned-заполнение: items = [(key, value, version), ...]."""
     items = list(items)
-    if not items or _breaker_open():
+    if not items:
+        return
+    redis_keys = [_cache_key(namespace, key) for key, _, _ in items]
+    if not _ready(redis_keys):
         return
     try:
         pipe = get_redis().pipeline(transaction=False)
@@ -169,24 +222,19 @@ def set_many(namespace: str, items) -> None:
             )
         pipe.execute()
     except redis.RedisError as exc:
-        for key, _, _ in items:
-            _delete_quietly(_cache_key(namespace, key))
+        # Никаких per-key DEL с сетевыми таймаутами: открываем breaker и
+        # запоминаем ключи; batch DEL уйдёт после восстановления Redis.
         _on_failure("set_many", exc)
+        _mark_dirty(redis_keys)
 
 
 def invalidate(namespace: str, key: str) -> None:
     """Удалить ключ из кэша (best-effort)."""
-    if _breaker_open():
+    redis_key = _cache_key(namespace, key)
+    if not _ready([redis_key]):
         return
     try:
-        get_redis().delete(_cache_key(namespace, key))
+        get_redis().delete(redis_key)
     except redis.RedisError as exc:
         _on_failure("invalidate", exc)
-
-
-def _delete_quietly(redis_key: str) -> None:
-    """DEL в обход breaker: заполнение уже упало, пытаемся снять stale-ключ."""
-    try:
-        get_redis().delete(redis_key)
-    except redis.RedisError:
-        pass
+        _mark_dirty([redis_key])

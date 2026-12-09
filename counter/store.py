@@ -466,12 +466,15 @@ def set_value(
     return counter
 
 
-def get_one(namespace: str, key: str) -> dict:
-    """Cache-aside чтение одного счётчика; отсутствующий — value=0, exists=False."""
+def get_one(namespace: str, key: str, use_cache: bool = True) -> dict:
+    """Cache-aside чтение; use_cache=False — свежее чтение из PostgreSQL.
+
+    Отсутствующий счётчик — value=0, exists=False.
+    """
     namespace = normalize_namespace(namespace)
     key = normalize_key(key)
 
-    cached = cache.get_one(namespace, key)
+    cached = cache.get_one(namespace, key) if use_cache else None
     if cached is not None:
         return _counter(
             namespace, key, cached["value"], cached["version"], exists=True
@@ -487,19 +490,26 @@ def get_one(namespace: str, key: str) -> dict:
         return _counter(namespace, key, 0, 0, exists=False)
 
     counter = _counter(namespace, key, row["value"], row["version"])
-    cache.set_one(namespace, key, counter["value"], counter["version"])
+    if use_cache:
+        cache.set_one(namespace, key, counter["value"], counter["version"])
     return counter
 
 
-def get_many(namespace: str, keys) -> list:
-    """Batch-чтение: кэш pipeline-ом, недостающие — одним SQL; порядок keys сохранён."""
+def get_many(namespace: str, keys, use_cache: bool = True) -> list:
+    """Batch-чтение: кэш pipeline-ом, недостающие — одним SQL; порядок keys сохранён.
+
+    use_cache=False — все ключи читаются из PostgreSQL (reconciliation).
+    """
     namespace = normalize_namespace(namespace)
     if not isinstance(keys, (list, tuple)):
         keys = list(keys)
     canonical_keys = [normalize_key(key) for key in keys]
     unique_keys = list(dict.fromkeys(canonical_keys))
 
-    cached = cache.get_many(namespace, unique_keys) if unique_keys else {}
+    if use_cache:
+        cached = cache.get_many(namespace, unique_keys) if unique_keys else {}
+    else:
+        cached = {}
     missing = [key for key in unique_keys if key not in cached]
 
     if missing:
@@ -515,7 +525,7 @@ def get_many(namespace: str, keys) -> list:
                 "version": row["version"],
             }
             found.append((row["key"], row["value"], row["version"]))
-        if found:
+        if found and use_cache:
             cache.set_many(namespace, found)
 
     result = []
