@@ -1,8 +1,11 @@
+import os
+
 from passlib.context import CryptContext
 from datetime import datetime, timedelta, timezone
 from jose import jwt
 
-SECRET_KEY = "super-secret-key-change-in-production" # В проде выносить в env
+# Общий секрет монолита и сервисов; в проде задаётся через env JWT_SECRET
+SECRET_KEY = os.getenv("JWT_SECRET", "super-secret-key-change-in-production")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 30
 

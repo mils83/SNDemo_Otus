@@ -1,7 +1,7 @@
 {
-  "uid": "in-memory",
-  "title": "In-Memory dialogs",
-  "tags": ["tarantool", "dialog", "highload"],
+  "uid": "chat-service",
+  "title": "Chat service",
+  "tags": ["chat", "dialog", "highload"],
   "timezone": "browser",
   "schemaVersion": 39,
   "version": 1,
@@ -16,7 +16,7 @@
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
-          "expr": "sum by (op, backend) (rate(dialog_requests_total{status=\"ok\"}[1m]))",
+          "expr": "sum by (op, backend) (rate(dialog_requests_total{job=\"chat\",status=\"ok\"}[1m]))",
           "legendFormat": "{{op}} / {{backend}}"
         }
       ],
@@ -30,7 +30,7 @@
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
-          "expr": "histogram_quantile(0.95, sum by (le, op, backend) (rate(dialog_request_seconds_bucket[$__rate_interval])))",
+          "expr": "histogram_quantile(0.95, sum by (le, op, backend) (rate(dialog_request_seconds_bucket{job=\"chat\"}[$__rate_interval])))",
           "legendFormat": "{{op}} / {{backend}}"
         }
       ],
@@ -44,7 +44,7 @@
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
-          "expr": "sum by (backend, status) (rate(dialog_requests_total{status=~\"unavailable|error\"}[1m]))",
+          "expr": "sum by (backend, status) (rate(dialog_requests_total{job=\"chat\",status=~\"unavailable|error\"}[1m]))",
           "legendFormat": "{{backend}} / {{status}}"
         }
       ],
@@ -58,7 +58,7 @@
       "datasource": { "type": "prometheus", "uid": "prometheus" },
       "targets": [
         {
-          "expr": "sum by (backend) (dialog_requests_total)",
+          "expr": "sum by (backend) (dialog_requests_total{job=\"chat\"})",
           "legendFormat": "{{backend}}"
         }
       ],
