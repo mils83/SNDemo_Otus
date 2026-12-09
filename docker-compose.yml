@@ -305,7 +305,8 @@ services:
       # Общий с chat секрет: токены выписывает монолит, проверяют оба.
       JWT_SECRET: ${JWT_SECRET:-super-secret-key-change-in-production}
     ports:
-      - ["8000:8000", "8004-8005:8000"]
+      - "8000:8000"
+      - "8004-8005:8000"
     volumes:
       # Скрипты и тесты ДЗ живут рядом с кодом и запускаются в контейнере:
       # docker compose exec app python scripts/<script>.py / pytest tests/
