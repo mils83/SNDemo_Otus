@@ -361,7 +361,11 @@ def apply(operations: list, idempotency_key: str) -> dict:
                     )
                     duplicate = False
 
-    _cache_results(results)
+    # Повтор команды не должен перезаписывать кэш сохранённым старым ответом:
+    # если счётчик уже изменился более новыми командами, а ключ кэша успел
+    # истечь/эвиктиться, versioned-Lua впишет stale-значение как в пустой ключ.
+    if not duplicate:
+        _cache_results(results)
     return {"results": results, "duplicate": duplicate}
 
 
@@ -445,6 +449,7 @@ def set_value(
                     counter = _read_command_counter(
                         cur, idempotency_key, payload_hash
                     )
+                    duplicate = True
                 else:
                     counter = _set_value_locked(
                         cur, namespace, key, value, expected_version
@@ -453,8 +458,11 @@ def set_value(
                         _SAVE_COMMAND_RESPONSE,
                         (Json(counter), idempotency_key),
                     )
+                    duplicate = False
 
-    _cache_results([counter])
+    # См. apply: на replay не пишем в кэш старый сохранённый ответ.
+    if not duplicate:
+        _cache_results([counter])
     return counter
 
 

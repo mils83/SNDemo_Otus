@@ -82,3 +82,176 @@ def test_cache_failure_is_swallowed(monkeypatch):
         monkeypatch.setattr(cache, "_breaker_until", 0.0)
         result = call()
         assert result is None or result == {}
+
+
+def _unwrap_json(value):
+    # psycopg2.extras.Json хранит исходный объект в .adapted.
+    return getattr(value, "adapted", value)
+
+
+class _FakeDatabase:
+    """Мини-БД для сценария replay: журнал команд и таблица counters."""
+
+    def __init__(self):
+        self.commands = {}
+        self.counters = {}
+
+
+class _FakeCursor:
+    def __init__(self, database):
+        self.database = database
+        self.result = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def execute(self, sql, params=()):
+        normalized = " ".join(sql.split())
+        if "INSERT INTO counter_commands" in normalized:
+            key, payload_hash, payload = params
+            if key in self.database.commands:
+                self.result = None
+            else:
+                self.database.commands[key] = {
+                    "payload_hash": payload_hash,
+                    "payload": _unwrap_json(payload),
+                    "response": None,
+                }
+                self.result = {"idempotency_key": key}
+        elif normalized.startswith("UPDATE counter_commands"):
+            response, key = params
+            self.database.commands[key]["response"] = _unwrap_json(response)
+            self.result = None
+        elif "FROM counter_commands" in normalized:
+            row = self.database.commands.get(params[0])
+            self.result = dict(row) if row is not None else None
+        elif normalized.startswith("INSERT INTO counters"):
+            namespace, key, delta = params
+            row = self.database.counters.get((namespace, key))
+            if row is None:
+                row = {"value": delta, "version": 1}
+            else:
+                row["value"] += delta
+                row["version"] += 1
+            self.database.counters[(namespace, key)] = row
+            self.result = dict(row)
+        elif normalized.startswith("UPDATE counters"):
+            value, namespace, key = params
+            row = self.database.counters[(namespace, key)]
+            row["value"] = value
+            row["version"] += 1
+            self.result = dict(row)
+        elif "FROM counters" in normalized:
+            row = self.database.counters.get((params[0], params[1]))
+            self.result = dict(row) if row is not None else None
+        else:
+            raise AssertionError(f"неожиданный SQL: {normalized}")
+
+    def fetchone(self):
+        return self.result
+
+    def close(self):
+        pass
+
+
+class _FakeConnection:
+    closed = 0
+
+    def __init__(self, database):
+        self.database = database
+
+    def cursor(self):
+        return _FakeCursor(self.database)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def rollback(self):
+        pass
+
+
+class _FakeCounterCache:
+    """In-memory кэш счётчиков вместо Redis."""
+
+    def __init__(self):
+        self.data = {}
+
+    def get_one(self, namespace, key):
+        return self.data.get((namespace, key))
+
+    def get_many(self, namespace, keys):
+        return {
+            key: self.data[(namespace, key)]
+            for key in keys
+            if (namespace, key) in self.data
+        }
+
+    def set_one(self, namespace, key, value, version):
+        self.data[(namespace, key)] = {"value": value, "version": version}
+
+    def set_many(self, namespace, items):
+        for key, value, version in items:
+            self.set_one(namespace, key, value, version)
+
+    def invalidate(self, namespace, key):
+        self.data.pop((namespace, key), None)
+
+
+def _install_fake_store(monkeypatch):
+    """Подменить counter-db и Redis фейками одного теста."""
+    database = _FakeDatabase()
+    monkeypatch.setattr(store.db, "get_conn", lambda: _FakeConnection(database))
+    monkeypatch.setattr(store.db, "put_conn", lambda conn: None)
+
+    fake_cache = _FakeCounterCache()
+    for name in ("get_one", "get_many", "set_one", "set_many", "invalidate"):
+        monkeypatch.setattr(store.cache, name, getattr(fake_cache, name))
+    return database, fake_cache
+
+
+def test_duplicate_replay_does_not_cache_stale_result(monkeypatch):
+    """Replay старой команды при пустом кэше не затирает более новое значение."""
+    _, fake_cache = _install_fake_store(monkeypatch)
+
+    first_key = "command-a"
+    operations = [{"namespace": "unread", "key": "User42", "delta": 1}]
+    first = store.apply(operations, first_key)
+    second = store.apply(operations, "command-b")
+    assert first["results"][0]["value"] == 1
+    assert second["results"][0]["value"] == 2
+
+    # TTL/restart/eviction: ключа в кэше нет.
+    fake_cache.data.clear()
+
+    replay = store.apply(operations, first_key)
+    assert replay["duplicate"] is True
+    assert replay["results"][0]["value"] == 1  # сохранённый ответ старой команды
+
+    current = store.get_one("unread", "user42")
+    assert current["value"] == 2
+    assert current["version"] == second["results"][0]["version"]
+
+
+def test_set_value_replay_does_not_cache_stale_result(monkeypatch):
+    """Повтор set_value также не пишет старый ответ в опустевший кэш."""
+    _, fake_cache = _install_fake_store(monkeypatch)
+
+    first = store.set_value("unread", "user42", 5, "set-a")
+    second = store.set_value("unread", "user42", 9, "set-b")
+    assert first["value"] == 5
+    assert second["value"] == 9
+
+    fake_cache.data.clear()
+
+    replay = store.set_value("unread", "user42", 5, "set-a")
+    assert replay == first
+
+    current = store.get_one("unread", "user42")
+    assert current["value"] == 9
+    assert current["version"] == second["version"]
