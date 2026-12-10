@@ -182,21 +182,18 @@
 
         <!-- store -> API: result -->
         <line x1="532" y1="272" x2="532" y2="221" stroke="#2e7d5b" stroke-width="1.2" marker-end="url(#counter-service-architecture-arrow-green)"/>
-        <rect x="490" y="240" width="36" height="12" rx="2" fill="#ffffff"/>
-        <text x="508" y="249" fill="#2e7d5b" font-size="8" font-family="'Roboto Mono', monospace"
-              text-anchor="middle" letter-spacing="0.08em">RESULT</text>
 
         <path d="M556,292 H572 Q580,292 580,284 V188 Q580,180 588,180 H607"
               fill="none" stroke="#bf4520" stroke-width="1.4"
               marker-start="url(#counter-service-architecture-arrow-green-rev)" marker-end="url(#counter-service-architecture-arrow-accent)"/>
-        <rect x="588" y="236" width="56" height="12" rx="2" fill="#ffffff"/>
-        <text x="616" y="245" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
+        <rect x="600" y="236" width="56" height="12" rx="2" fill="#ffffff"/>
+        <text x="628" y="245" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">SQL / ROWS</text>
 
         <line x1="776" y1="180" x2="855" y2="180" stroke="#bf4520" stroke-width="1.4"
               marker-start="url(#counter-service-architecture-arrow-green-rev)" marker-end="url(#counter-service-architecture-arrow-accent)"/>
-        <rect x="800" y="158" width="32" height="12" rx="2" fill="#ffffff"/>
-        <text x="816" y="167" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
+        <rect x="800" y="152" width="32" height="12" rx="2" fill="#ffffff"/>
+        <text x="816" y="161" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">SQL</text>
 
         <line x1="556" y1="312" x2="607" y2="312" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#counter-service-architecture-arrow-link)"/>
@@ -211,8 +208,8 @@
 
         <line x1="776" y1="320" x2="855" y2="320" stroke="#2e5aa8" stroke-width="1.2"
               marker-start="url(#counter-service-architecture-arrow-green-rev)" marker-end="url(#counter-service-architecture-arrow-link)"/>
-        <rect x="800" y="298" width="40" height="12" rx="2" fill="#ffffff"/>
-        <text x="820" y="307" fill="#2e5aa8" font-size="8" font-family="'Roboto Mono', monospace"
+        <rect x="800" y="292" width="40" height="12" rx="2" fill="#ffffff"/>
+        <text x="820" y="301" fill="#2e5aa8" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">HMGET</text>
 
         <text x="608" y="384" fill="#bf4520" font-size="7" font-family="'Roboto Mono', monospace"
