@@ -22,7 +22,6 @@
           <marker id="counter-service-architecture-arrow-accent" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
           <marker id="counter-service-architecture-arrow-link" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
           <marker id="counter-service-architecture-arrow-green" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e7d5b"/></marker>
-          <marker id="counter-service-architecture-arrow-green-rev" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto-start-reverse"><polygon points="0 0, 8 3, 0 6" fill="#2e7d5b"/></marker>
         </defs>
 
         <rect width="100%" height="100%" fill="#ffffff"/>
@@ -185,13 +184,13 @@
 
         <path d="M556,292 H572 Q580,292 580,284 V188 Q580,180 588,180 H607"
               fill="none" stroke="#bf4520" stroke-width="1.4"
-              marker-start="url(#counter-service-architecture-arrow-green-rev)" marker-end="url(#counter-service-architecture-arrow-accent)"/>
+              marker-end="url(#counter-service-architecture-arrow-accent)"/>
         <rect x="600" y="236" width="56" height="12" rx="2" fill="#ffffff"/>
         <text x="628" y="245" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
-              text-anchor="middle" letter-spacing="0.08em">SQL / ROWS</text>
+              text-anchor="middle" letter-spacing="0.08em">SQL / TX</text>
 
         <line x1="776" y1="180" x2="855" y2="180" stroke="#bf4520" stroke-width="1.4"
-              marker-start="url(#counter-service-architecture-arrow-green-rev)" marker-end="url(#counter-service-architecture-arrow-accent)"/>
+              marker-end="url(#counter-service-architecture-arrow-accent)"/>
         <rect x="800" y="152" width="32" height="12" rx="2" fill="#ffffff"/>
         <text x="816" y="161" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">SQL</text>
@@ -207,7 +206,7 @@
               text-anchor="middle" letter-spacing="0.08em">HIT</text>
 
         <line x1="776" y1="320" x2="855" y2="320" stroke="#2e5aa8" stroke-width="1.2"
-              marker-start="url(#counter-service-architecture-arrow-green-rev)" marker-end="url(#counter-service-architecture-arrow-link)"/>
+              marker-end="url(#counter-service-architecture-arrow-link)"/>
         <rect x="800" y="292" width="40" height="12" rx="2" fill="#ffffff"/>
         <text x="820" y="301" fill="#2e5aa8" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">HMGET</text>
