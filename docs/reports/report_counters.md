@@ -20,14 +20,13 @@ kill реплики, остановка Redis, остановка counter вме
 
 ![Схема места counter в стеке](img/counters-architecture.png)
 
-Рис. 1. Место `counter` в стеке: legacy REST (`/dialog/*`) — `app + Citus`, v1 REST
-(`/v1/dialogs/*`) — `chat + Tarantool`; лента постов идёт через RabbitMQ и worker/WS.
-Счётчики живут в отдельном `counter` с `counter-db`/`counter-redis`; снаружи —
-Nginx `:8081`. Потребители: `chat` отдаёт unread клиенту, `show_counters.py` и
-`reconcile_counters.py` читают counter напрямую. История диалогов переносится
-из Citus в Tarantool, обратной синхронизации нет.
-Исходник схемы — `img/counters-architecture.html`, экспорт —
-`img/counters-architecture.png`.
+Рис. 1. Место `counter` в стеке: legacy REST (`/dialog/*`) — `app + Citus`,
+v1 REST (`/v1/dialogs/*`) — `chat + Tarantool`. Счётчики живут в отдельном
+`counter` с `counter-db`/`counter-redis`; снаружи — Nginx `:8081`. Потребители:
+`chat` отдаёт unread клиенту, `show_counters.py` и `reconcile_counters.py`
+читают counter напрямую. История диалогов переносится из Citus в Tarantool,
+обратной синхронизации нет. Исходник схемы — `img/counters-architecture.html`,
+экспорт — `img/counters-architecture.png`.
 
 Цвета: синий — GET, коралловый — POST/PUT, запись и события, зелёный —
 чтение/ответ. Пунктир — вспомогательный поток: best-effort запись постов,
@@ -37,13 +36,14 @@ outbox/relay и fallback GET в БД. У `counter` GET идёт cache-aside: с�
 и обратно.
 
 Пример: `POST /post/create` от клиента (коралловая стрелка) приходит в `app`;
-`app` публикует `post.created` в RabbitMQ и best-effort обновляет `posts ±1`
-в counter. `post.deleted` в RabbitMQ не публикуется: удаление поста
-инвалидирует ленту и best-effort уменьшает счётчик. Для legacy `/dialog/send`
-цепочка другая: `app → chat → Tarantool → outbox → relay → counter`.
-v1-чат в RabbitMQ не публикует: `POST /v1/dialogs/.../messages` одной
-транзакцией пишет сообщение и `counter_outbox` в Tarantool, а relay доставляет
-событие в counter.
+`app` best-effort обновляет `posts ±1` в counter. Публикация `post.created`
+в RabbitMQ относится к ленте и на схеме не показана. `post.deleted` в RabbitMQ
+не публикуется: удаление поста инвалидирует ленту и best-effort уменьшает
+счётчик. Для legacy `/dialog/send` цепочка другая:
+`app → chat → Tarantool → outbox → relay → counter`. v1-чат в RabbitMQ
+не публикует: `POST /v1/dialogs/.../messages` одной транзакцией пишет
+сообщение и `counter_outbox` в Tarantool, а relay доставляет событие
+в counter.
 
 Основные компоненты:
 
@@ -64,8 +64,9 @@ v1-чат в RabbitMQ не публикует: `POST /v1/dialogs/.../messages` �
 
 Личные сообщения по умолчанию живут в Tarantool; Citus хранит baseline `messages`
 и историю для `DIALOGS_BACKEND=postgres`. Перенос `migrate_dialogs.py` идёт только
-из Citus в Tarantool; обратной синхронизации нет. RabbitMQ и worker/WS на схеме —
-существующий путь ленты постов; counter в нём не участвует.
+из Citus в Tarantool; обратной синхронизации нет. RabbitMQ и worker/WS —
+отдельный поток ленты постов; в схему счётчиков он не входит, counter в нём
+не участвует.
 
 ## 2. Generic-модель и низкая связность
 

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg viewBox="0 0 960 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="counters-architecture-title counters-architecture-desc" id="counters-architecture-root">
         <title id="counters-architecture-title">Сервис счётчиков в стеке</title>
-        <desc id="counters-architecture-desc">Схема: legacy app публикует post.created в RabbitMQ; v1 chat пишет сообщения и outbox в Tarantool, relay доставляет счётчики; counter читает Redis с fallback в PostgreSQL и пишет в оба хранилища; история диалогов переносится из Citus в Tarantool без обратной синхронизации.</desc>
+        <desc id="counters-architecture-desc">Схема: клиент, legacy app с фасадом в v1 chat, Tarantool, relay и counter с отдельными counter-db и counter-redis; v1 chat пишет сообщения и outbox в Tarantool, relay доставляет счётчики; counter читает Redis с fallback в PostgreSQL и пишет в оба хранилища; история диалогов переносится из Citus в Tarantool без обратной синхронизации.</desc>
         <defs>
       <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;family=Noto+Serif:ital@0;1&amp;family=Noto+Sans+KR:wght@400;500;600&amp;family=Noto+Serif+KR:wght@400&amp;family=Noto+Sans+TC:wght@400;500;600&amp;family=Noto+Serif+TC:wght@400&amp;display=swap');
       #counters-architecture-root { --color-paper:   #ffffff;
@@ -67,21 +67,16 @@
               text-anchor="middle" letter-spacing="0.08em">FACADE</text>
 
         <!-- client -> v1 chat: GET -->
-        <path d="M164,300 H212 Q220,300 220,308 H231"
-              fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#counters-architecture-arrow-link)"/>
-        <rect x="176" y="306" width="32" height="12" rx="2" fill="#ffffff"/>
-        <text x="192" y="315" fill="#2e5aa8" font-size="8" font-family="'Roboto Mono', monospace"
+        <line x1="164" y1="308" x2="231" y2="308" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#counters-architecture-arrow-link)"/>
+        <rect x="176" y="290" width="32" height="12" rx="2" fill="#ffffff"/>
+        <text x="192" y="299" fill="#2e5aa8" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">GET</text>
 
         <!-- client -> v1 chat: POST/PUT -->
-        <path d="M164,324 H212 Q220,324 220,332 H231"
-              fill="none" stroke="#bf4520" stroke-width="1.2" marker-end="url(#counters-architecture-arrow-accent)"/>
-        <rect x="176" y="330" width="32" height="12" rx="2" fill="#ffffff"/>
-        <text x="192" y="339" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
+        <line x1="164" y1="332" x2="231" y2="332" stroke="#bf4520" stroke-width="1.2" marker-end="url(#counters-architecture-arrow-accent)"/>
+        <rect x="176" y="338" width="32" height="12" rx="2" fill="#ffffff"/>
+        <text x="192" y="347" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">POST</text>
-
-        <!-- app -> RabbitMQ (post.created; event) -->
-        <line x1="392" y1="148" x2="439" y2="148" stroke="#bf4520" stroke-width="1.2" marker-end="url(#counters-architecture-arrow-accent)"/>
 
         <!-- app -> counter (posts best-effort; auxiliary write) -->
         <path d="M392,188 H712 Q720,188 720,196 V243" fill="none" stroke="#bf4520" stroke-width="1"
@@ -111,8 +106,8 @@
               text-anchor="middle" letter-spacing="0.08em">ЗНАЧЕНИЕ</text>
 
         <!-- chat -> client (unread to consumer; outgoing) -->
-        <path d="M232,356 H128 Q120,356 120,349" fill="none" stroke="#2e7d5b" stroke-width="1.2"
-              marker-end="url(#counters-architecture-arrow-green)"/>
+        <path d="M280,368 V372 Q280,380 272,380 H128 Q120,380 120,372 V349"
+              fill="none" stroke="#2e7d5b" stroke-width="1.2" marker-end="url(#counters-architecture-arrow-green)"/>
         <rect x="168" y="362" width="44" height="12" rx="2" fill="#ffffff"/>
         <text x="190" y="371" fill="#2e7d5b" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">UNREAD</text>
@@ -230,19 +225,6 @@
               text-anchor="middle">сообщения · read_state</text>
         <text x="312" y="455" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
               text-anchor="middle">counter_outbox</text>
-
-        <!-- Node: RabbitMQ -->
-        <rect x="440" y="96" width="160" height="80" rx="6" fill="#ffffff"/>
-        <rect x="440" y="96" width="160" height="80" rx="6" fill="#2d3142" stroke="#2d3142" stroke-width="1" fill-opacity="0.035" stroke-opacity="0.30"/>
-        <rect x="448" y="104" width="24" height="12" rx="2" fill="none" stroke="#2d3142" stroke-width="0.8" stroke-opacity="0.22"/>
-        <text x="460" y="113" fill="#5a6580" font-size="7" font-family="'Roboto Mono', monospace"
-              text-anchor="middle" letter-spacing="0.08em">MQ</text>
-        <text x="520" y="134" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
-              text-anchor="middle">RabbitMQ</text>
-        <text x="520" y="150" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
-              text-anchor="middle">post.created</text>
-        <text x="520" y="163" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
-              text-anchor="middle">worker/WS → ленты</text>
 
         <!-- Node: relay -->
         <rect x="616" y="388" width="160" height="80" rx="6" fill="#ffffff"/>
