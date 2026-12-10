@@ -24,9 +24,11 @@ kill реплики, остановка Redis, остановка counter вме
 (`/v1/dialogs/*`) — `chat + Tarantool`; лента постов идёт через RabbitMQ и worker/WS.
 Счётчики живут в отдельном `counter` с `counter-db`/`counter-redis`; снаружи —
 Nginx `:8081`. Потребители: `chat` отдаёт unread клиенту, `show_counters.py` и
-`reconcile_counters.py` читают counter напрямую. История диалогов переносится из
-Citus в Tarantool, обратной синхронизации нет. Исходник схемы —
-`img/counters-architecture.html`, экспорт — `img/counters-architecture.png`.
+`reconcile_counters.py` читают counter напрямую. Цвета: синий — входящие,
+зелёный — исходящие, коралловый — основная запись, янтарный — резерв/кэш.
+История диалогов переносится из Citus в Tarantool, обратной синхронизации нет.
+Исходник схемы — `img/counters-architecture.html`, экспорт —
+`img/counters-architecture.png`.
 
 Основные компоненты:
 
