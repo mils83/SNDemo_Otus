@@ -34,13 +34,14 @@
 `legacy /dialog/*` включает фасад в `chat` v1; `v1` и unread включают работу
 со счётчиками через outbox/read.
 
-## 2. Component: сервисы и связи
+## 2. Component: сервисы и интерфейсы
 
-![Component: текущие сервисы и хранилища](uml/02-component.png)
+![Component: сервисы и интерфейсы](uml/02-component.png)
 
 [Открыть в полном размере](uml/02-component.png)
 
-Текущее состояние:
+На диаграмме — только сервисы и интерфейсы, без хранилищ: так компоненты
+не слипаются. Зависимости от данных — в таблице ниже.
 
 - `app` — legacy-монолит: `/login`, `/user/*`, `/friend/*`, `/post/*`, `/feed`,
   а `/dialog/*` — фасад в `chat` v1;
@@ -49,11 +50,21 @@
 - `counter` — доменно-нейтральные счётчики; `counter-relay` доставляет
   `counter_outbox` из Tarantool;
 - `feed worker` и `ws` — лента постов и WebSocket-уведомления;
-- `Citus` — users/friends/posts и baseline `messages`;
-- `Tarantool-1/2` — основной backend диалогов (`messages`, `read_state`,
-  `counter_outbox`);
-- `RabbitMQ` — `post.created` и `ws.events`; `counter-db`/`counter-redis` —
-  отдельные хранилища счётчиков.
+- `RabbitMQ` — `post.created` и `ws.events`.
+
+| Компонент | Хранилище/брокер | Что делает |
+| --- | --- | --- |
+| `app` | Citus | users, friends, posts, baseline `messages` |
+| `app` | `counter` | best-effort `posts:{author}` ±1 |
+| `app` | RabbitMQ | публикует `post.created` |
+| `chat` | Citus | `users` для 404 и старых токенов (текущая связка) |
+| `chat` | Tarantool | dialogs, `read_state`, `counter_outbox` |
+| `chat` | `counter` | читает unread |
+| `counter-relay` | Tarantool | читает `counter_outbox` |
+| `counter-relay` | `counter` | применяет идемпотентные команды |
+| `feed worker` | Citus, Redis, RabbitMQ | читает посты/друзей, пишет ленты, публикует `ws.events` |
+| `ws` | RabbitMQ | подписки на `ws.events` |
+| `counter` | `counter-db`, `counter-redis` | durable-значения и кэш |
 
 Legacy- и v1-диалоги используют один `chat.store` и один выбранный
 `DIALOGS_BACKEND`, поэтому между ними нет отдельной синхронизации. Citus

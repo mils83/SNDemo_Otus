@@ -1,4 +1,5 @@
 @startuml
+left to right direction
 skinparam backgroundColor #FFFFFF
 skinparam defaultFontName "Arial"
 skinparam shadowing false
@@ -6,57 +7,35 @@ skinparam componentStyle rectangle
 skinparam linetype ortho
 skinparam componentBackgroundColor #FFFFFF
 skinparam componentBorderColor #2D3142
-skinparam databaseBackgroundColor #FFFFFF
-skinparam databaseBorderColor #4F5D75
 skinparam queueBackgroundColor #FFFFFF
 skinparam queueBorderColor #4F5D75
 skinparam noteBackgroundColor #FFFFFF
 skinparam noteBorderColor #4F5D75
 skinparam ArrowColor #4F5D75
+skinparam ArrowFontSize 10
+skinparam nodesep 45
+skinparam ranksep 90
 
 package "Edge" {
   [nginx\n:8080 / :8081] as Nginx
 }
 
-package "Legacy-монолит" {
-  [app FastAPI\n/login, /user/*, /friend/*\n/post/*, /feed\n/dialog/* — фасад] as App
-}
+[app FastAPI\n/login, /user/*, /friend/*\n/post/*, /feed\n/dialog/* — фасад] as App
+[chat FastAPI\nv1 dialogs / unread] as Chat
+[counter FastAPI\n/v1/counters] as Counter
+[counter-relay\noutbox worker] as Relay
+[worker / ws\nfeed worker + WebSocket] as Worker
+queue "RabbitMQ" as MQ
 
-package "Сервисы" {
-  [chat FastAPI\nv1 dialogs / unread] as Chat
-  [counter FastAPI\n/v1/counters] as Counter
-  [counter-relay\noutbox worker] as Relay
-  [feed worker\nматериализация лент] as Worker
-  [ws FastAPI\nWebSocket] as WS
-}
-
-package "Данные" {
-  database "Citus\nusers, friends, posts\nmessages baseline" as Citus
-  database "Tarantool-1/2\nmessages, read_state\ncounter_outbox" as TT
-  database "counter-db\nPostgreSQL" as CDB
-  database "counter-redis\nRedis cache" as CRedis
-  database "Redis\nfeed cache" as Redis
-  queue "RabbitMQ" as MQ
-}
-
-Nginx --> App : HTTP / JWT
-Nginx --> Chat : HTTP / JWT
-Nginx --> Counter : HTTP /\nservice token
-App --> Citus : SQL
-App --> Chat : REST v1\n(legacy facade)
+Nginx --> App : JWT
+Nginx --> Chat : JWT
+Nginx --> Counter : service token
+App --> Chat : facade
+App --> Counter : posts ±1
 App --> MQ : post.created
-App --> Counter : posts ±1\nservice token
-Chat --> Citus : users (404, old tokens)\nтекущая связность
-Chat --> TT : Tarantool UDF
-Chat --> Counter : unread read\nservice token
-Relay --> TT : outbox
-Relay --> Counter : apply\nservice token
-Worker --> MQ : consume
-Worker --> Citus : posts / friends
-Worker --> Redis : feed cache
-WS --> MQ : subscribe
-Counter --> CDB : SQL
-Counter --> CRedis : cache
+Chat --> Counter : unread
+Relay --> Counter : apply
+Worker --> MQ : consume / subscribe
 
 note right of Chat
   Legacy /dialog/* и v1 идут
@@ -64,9 +43,8 @@ note right of Chat
   выбранный DIALOGS_BACKEND
 end note
 
-note right of TT
-  Citus messages — baseline;
-  Tarantool — основной backend.
-  Обратной синхронизации нет.
+note bottom of Counter
+  Хранилища и зависимости —
+  в таблице ниже.
 end note
 @enduml
