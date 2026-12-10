@@ -70,13 +70,12 @@
     <div class="diagram-container">
       <svg viewBox="0 0 960 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="counters-architecture-title counters-architecture-desc">
         <title id="counters-architecture-title">Сервис счётчиков в стеке</title>
-        <desc id="counters-architecture-desc">Схема: legacy и v1 REST-блоки, RabbitMQ, Tarantool, relay и counter с отдельными counter-db и counter-redis; история диалогов переносится из Citus в Tarantool, обратной синхронизации нет.</desc>
+        <desc id="counters-architecture-desc">Схема: legacy app публикует post.created в RabbitMQ; v1 chat пишет сообщения и outbox в Tarantool, relay доставляет счётчики; counter читает Redis с fallback в PostgreSQL и пишет в оба хранилища; история диалогов переносится из Citus в Tarantool без обратной синхронизации.</desc>
         <defs>
           <marker id="arrow" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
           <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
           <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
           <marker id="arrow-green" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e7d5b"/></marker>
-          <marker id="arrow-post" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#6b4a8a"/></marker>
         </defs>
 
         <rect width="100%" height="100%" fill="#ffffff"/>
@@ -94,7 +93,7 @@
         <text x="290" y="277" fill="#5a6580" font-size="7" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.12em">V1 REST · /v1/dialogs/*</text>
 
-        <rect x="616" y="96" width="336" height="388" rx="8"
+        <rect x="600" y="96" width="352" height="388" rx="8"
               fill="rgba(45,49,66,0.025)" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
         <rect x="724" y="100" width="120" height="12" rx="2" fill="#ffffff"/>
         <text x="784" y="109" fill="#5a6580" font-size="7" font-family="'Roboto Mono', monospace"
@@ -102,42 +101,44 @@
 
         <!-- Arrows first (behind boxes) -->
         <!-- client -> legacy app: GET -->
-        <path d="M180,260 H192 Q200,260 200,252 V148 Q200,140 208,140 H231"
+        <path d="M164,236 H184 Q192,236 192,228 V148 Q192,140 200,140 H231"
               fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
-        <rect x="184" y="242" width="32" height="12" rx="2" fill="#ffffff"/>
-        <text x="200" y="251" fill="#2e5aa8" font-size="8" font-family="'Roboto Mono', monospace"
+        <rect x="168" y="242" width="32" height="12" rx="2" fill="#ffffff"/>
+        <text x="184" y="251" fill="#2e5aa8" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">GET</text>
 
         <!-- client -> legacy app: POST/PUT -->
-        <path d="M180,284 H204 Q212,284 212,276 V176 Q212,168 220,168 H231"
-              fill="none" stroke="#6b4a8a" stroke-width="1.2" marker-end="url(#arrow-post)"/>
-        <rect x="184" y="262" width="32" height="12" rx="2" fill="#ffffff"/>
-        <text x="200" y="271" fill="#6b4a8a" font-size="8" font-family="'Roboto Mono', monospace"
+        <path d="M164,260 H196 Q204,260 204,252 V176 Q204,168 212,168 H231"
+              fill="none" stroke="#bf4520" stroke-width="1.2" marker-end="url(#arrow-accent)"/>
+        <rect x="176" y="266" width="32" height="12" rx="2" fill="#ffffff"/>
+        <text x="192" y="275" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">POST</text>
 
         <!-- app -> chat: facade POST/PUT -->
-        <line x1="384" y1="208" x2="384" y2="287" stroke="#6b4a8a" stroke-width="1.2" marker-end="url(#arrow-post)"/>
-        <rect x="392" y="242" width="48" height="12" rx="2" fill="#ffffff"/>
-        <text x="416" y="251" fill="#6b4a8a" font-size="8" font-family="'Roboto Mono', monospace"
+        <line x1="376" y1="208" x2="376" y2="287" stroke="#bf4520" stroke-width="1.2" marker-end="url(#arrow-accent)"/>
+        <rect x="384" y="242" width="48" height="12" rx="2" fill="#ffffff"/>
+        <text x="408" y="251" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">FACADE</text>
 
         <!-- client -> v1 chat: GET -->
-        <line x1="180" y1="300" x2="231" y2="300" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
-        <rect x="196" y="282" width="32" height="12" rx="2" fill="#ffffff"/>
-        <text x="212" y="291" fill="#2e5aa8" font-size="8" font-family="'Roboto Mono', monospace"
+        <path d="M164,300 H212 Q220,300 220,308 H231"
+              fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+        <rect x="176" y="306" width="32" height="12" rx="2" fill="#ffffff"/>
+        <text x="192" y="315" fill="#2e5aa8" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">GET</text>
 
         <!-- client -> v1 chat: POST/PUT -->
-        <line x1="180" y1="316" x2="231" y2="316" stroke="#6b4a8a" stroke-width="1.2" marker-end="url(#arrow-post)"/>
-        <rect x="184" y="298" width="40" height="12" rx="2" fill="#ffffff"/>
-        <text x="204" y="307" fill="#6b4a8a" font-size="8" font-family="'Roboto Mono', monospace"
+        <path d="M164,324 H212 Q220,324 220,332 H231"
+              fill="none" stroke="#bf4520" stroke-width="1.2" marker-end="url(#arrow-accent)"/>
+        <rect x="176" y="330" width="32" height="12" rx="2" fill="#ffffff"/>
+        <text x="192" y="339" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">POST</text>
 
-        <!-- app -> RabbitMQ (post.created; write) -->
+        <!-- app -> RabbitMQ (post.created; event) -->
         <line x1="392" y1="148" x2="439" y2="148" stroke="#bf4520" stroke-width="1.2" marker-end="url(#arrow-accent)"/>
 
-        <!-- app -> counter (posts best-effort; write) -->
-        <path d="M392,188 H712 Q720,188 720,196 V247" fill="none" stroke="#bf4520" stroke-width="1"
+        <!-- app -> counter (posts best-effort; auxiliary write) -->
+        <path d="M392,188 H712 Q720,188 720,196 V243" fill="none" stroke="#bf4520" stroke-width="1"
               stroke-dasharray="4,3" marker-end="url(#arrow-accent)"/>
         <rect x="726" y="208" width="56" height="12" rx="2" fill="#ffffff"/>
         <text x="734" y="217" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
@@ -149,56 +150,66 @@
         <text x="328" y="379" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
               letter-spacing="0.08em">СООБЩЕНИЯ</text>
 
-        <!-- chat -> counter (read/unread) -->
-        <path d="M392,328 H600 Q608,328 608,320 V296 H631"
+        <!-- chat -> counter (GET unread; request) -->
+        <path d="M392,308 H576 Q584,308 584,300 V284 Q584,276 592,276 H615"
               fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
-        <rect x="480" y="310" width="104" height="12" rx="2" fill="#ffffff"/>
-        <text x="532" y="319" fill="#2e5aa8" font-size="8" font-family="'Roboto Mono', monospace"
+        <rect x="460" y="290" width="104" height="12" rx="2" fill="#ffffff"/>
+        <text x="512" y="299" fill="#2e5aa8" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">ЗАПРОС UNREAD</text>
 
-        <!-- counter -> chat (read response; outgoing) -->
-        <path d="M680,328 V344 H393" fill="none" stroke="#2e7d5b" stroke-width="1"
-              stroke-dasharray="5,4" marker-end="url(#arrow-green)"/>
-        <rect x="500" y="326" width="64" height="12" rx="2" fill="#ffffff"/>
-        <text x="532" y="335" fill="#2e7d5b" font-size="8" font-family="'Roboto Mono', monospace"
+        <!-- counter -> chat (read response) -->
+        <path d="M616,300 H608 Q596,300 596,308 V340 Q596,348 588,348 H393"
+              fill="none" stroke="#2e7d5b" stroke-width="1.2" marker-end="url(#arrow-green)"/>
+        <rect x="480" y="330" width="64" height="12" rx="2" fill="#ffffff"/>
+        <text x="512" y="339" fill="#2e7d5b" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">ЗНАЧЕНИЕ</text>
 
         <!-- chat -> client (unread to consumer; outgoing) -->
-        <path d="M232,340 H110 V325" fill="none" stroke="#2e7d5b" stroke-width="1"
-              stroke-dasharray="5,4" marker-end="url(#arrow-green)"/>
-        <rect x="188" y="322" width="44" height="12" rx="2" fill="#ffffff"/>
-        <text x="210" y="331" fill="#2e7d5b" font-size="8" font-family="'Roboto Mono', monospace"
+        <path d="M232,356 H128 Q120,356 120,349" fill="none" stroke="#2e7d5b" stroke-width="1.2"
+              marker-end="url(#arrow-green)"/>
+        <rect x="168" y="362" width="44" height="12" rx="2" fill="#ffffff"/>
+        <text x="190" y="371" fill="#2e7d5b" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">UNREAD</text>
 
-        <!-- Tarantool -> relay (outbox; write path) -->
-        <line x1="392" y1="428" x2="631" y2="428" stroke="#bf4520" stroke-width="1.2" marker-end="url(#arrow-accent)"/>
+        <!-- Tarantool -> relay (outbox; auxiliary write path) -->
+        <line x1="392" y1="428" x2="615" y2="428" stroke="#bf4520" stroke-width="1.2"
+              stroke-dasharray="5,4" marker-end="url(#arrow-accent)"/>
         <rect x="480" y="410" width="48" height="12" rx="2" fill="#ffffff"/>
         <text x="504" y="419" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">OUTBOX</text>
 
-        <!-- relay -> counter (apply; SAGA write path) -->
-        <line x1="712" y1="388" x2="712" y2="327" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
-        <rect x="720" y="348" width="48" height="12" rx="2" fill="#ffffff"/>
-        <text x="728" y="357" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
+        <!-- relay -> counter (apply; auxiliary write path) -->
+        <line x1="696" y1="388" x2="696" y2="333" stroke="#bf4520" stroke-width="1.4"
+              stroke-dasharray="5,4" marker-end="url(#arrow-accent)"/>
+        <rect x="704" y="348" width="48" height="12" rx="2" fill="#ffffff"/>
+        <text x="712" y="357" fill="#bf4520" font-size="8" font-family="'Roboto Mono', monospace"
               letter-spacing="0.08em">ЗАПИСЬ</text>
 
         <!-- counter -> counter-db (primary write) -->
-        <path d="M792,280 H796 Q800,280 800,272 V188 Q800,180 808,180 H823"
+        <path d="M776,256 H784 Q792,256 792,248 V144 Q792,136 800,136 H831"
               fill="none" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
+
+        <!-- counter -> counter-db (GET fallback request) -->
+        <path d="M776,268 H796 Q804,268 804,260 V168 Q804,160 812,160 H831"
+              fill="none" stroke="#2e5aa8" stroke-width="1"
+              stroke-dasharray="5,4" marker-end="url(#arrow-link)"/>
+
+        <!-- counter-db -> counter (GET fallback response) -->
+        <path d="M831,184 H824 Q816,184 816,192 V272 Q816,280 808,280 H777"
+              fill="none" stroke="#2e7d5b" stroke-width="1"
+              stroke-dasharray="5,4" marker-end="url(#arrow-green)"/>
+
+        <!-- counter -> counter-redis (GET cache read) -->
+        <path d="M776,304 H796 Q804,304 804,312 V408 Q804,416 812,416 H831"
+              fill="none" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+
+        <!-- counter-redis -> counter (GET cache response) -->
+        <path d="M831,392 H824 Q816,392 816,384 V300 Q816,292 808,292 H777"
+              fill="none" stroke="#2e7d5b" stroke-width="1.2" marker-end="url(#arrow-green)"/>
 
         <!-- counter -> counter-redis (cache update, same write flow) -->
-        <path d="M792,316 H796 Q800,316 800,324 V336 Q800,344 808,344 H823"
+        <path d="M776,316 H784 Q792,316 792,324 V432 Q792,440 800,440 H831"
               fill="none" stroke="#bf4520" stroke-width="1.4" marker-end="url(#arrow-accent)"/>
-
-        <!-- GET: counter -> counter-db (fallback on cache miss) -->
-        <path d="M792,260 H800 Q808,260 808,252 V212 Q808,204 816,204 H823"
-              fill="none" stroke="#2e5aa8" stroke-width="1"
-              stroke-dasharray="5,4" marker-end="url(#arrow-link)"/>
-
-        <!-- GET: counter -> counter-redis (cache read) -->
-        <path d="M792,300 H800 Q808,300 808,308 V312 Q808,320 816,320 H823"
-              fill="none" stroke="#2e5aa8" stroke-width="1"
-              stroke-dasharray="5,4" marker-end="url(#arrow-link)"/>
 
         <!-- Callout: migration direction and absence of reverse sync -->
         <rect x="216" y="492" width="384" height="36" rx="4" fill="#ffffff" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
@@ -223,16 +234,16 @@
         </text>
 
         <!-- Node: client -->
-        <rect x="40" y="248" width="140" height="76" rx="6" fill="#ffffff"/>
-        <rect x="40" y="248" width="140" height="76" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
-        <rect x="48" y="256" width="48" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.22)" stroke-width="0.8"/>
-        <text x="72" y="265" fill="#5a6580" font-size="7" font-family="'Roboto Mono', monospace"
+        <rect x="24" y="220" width="140" height="128" rx="6" fill="#ffffff"/>
+        <rect x="24" y="220" width="140" height="128" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+        <rect x="32" y="228" width="48" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.22)" stroke-width="0.8"/>
+        <text x="56" y="237" fill="#5a6580" font-size="7" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">КЛИЕНТ</text>
-        <text x="110" y="286" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+        <text x="94" y="272" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
               text-anchor="middle">клиент</text>
-        <text x="110" y="302" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+        <text x="94" y="296" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
               text-anchor="middle">legacy / v1</text>
-        <text x="110" y="315" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+        <text x="94" y="314" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
               text-anchor="middle">JWT</text>
 
         <!-- Node: app + Citus (legacy REST) -->
@@ -283,60 +294,60 @@
         <text x="520" y="134" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
               text-anchor="middle">RabbitMQ</text>
         <text x="520" y="150" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
-              text-anchor="middle">post.created/deleted</text>
+              text-anchor="middle">post.created</text>
         <text x="520" y="163" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
               text-anchor="middle">worker/WS → ленты</text>
 
         <!-- Node: relay -->
-        <rect x="632" y="388" width="160" height="80" rx="6" fill="#ffffff"/>
-        <rect x="632" y="388" width="160" height="80" rx="6" fill="rgba(45,49,66,0.035)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
-        <rect x="640" y="396" width="40" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.22)" stroke-width="0.8"/>
-        <text x="660" y="405" fill="#5a6580" font-size="7" font-family="'Roboto Mono', monospace"
+        <rect x="616" y="388" width="160" height="80" rx="6" fill="#ffffff"/>
+        <rect x="616" y="388" width="160" height="80" rx="6" fill="rgba(45,49,66,0.035)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+        <rect x="624" y="396" width="40" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.22)" stroke-width="0.8"/>
+        <text x="644" y="405" fill="#5a6580" font-size="7" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">RELAY</text>
-        <text x="712" y="426" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+        <text x="696" y="426" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
               text-anchor="middle">counter-relay</text>
-        <text x="712" y="442" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+        <text x="696" y="442" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
               text-anchor="middle">outbox → counter</text>
-        <text x="712" y="455" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+        <text x="696" y="455" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
               text-anchor="middle">at-least-once</text>
 
         <!-- Node: counter (focal) -->
-        <rect x="632" y="248" width="160" height="80" rx="6" fill="#ffffff"/>
-        <rect x="632" y="248" width="160" height="80" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
-        <rect x="640" y="256" width="52" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
-        <text x="666" y="265" fill="#bf4520" font-size="7" font-family="'Roboto Mono', monospace"
+        <rect x="616" y="244" width="160" height="88" rx="6" fill="#ffffff"/>
+        <rect x="616" y="244" width="160" height="88" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+        <rect x="624" y="252" width="52" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
+        <text x="650" y="261" fill="#bf4520" font-size="7" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">COUNTER</text>
-        <text x="712" y="286" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+        <text x="696" y="286" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
               text-anchor="middle">counter :8000</text>
-        <text x="712" y="302" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+        <text x="696" y="302" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
               text-anchor="middle">Nginx :8081</text>
-        <text x="712" y="315" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+        <text x="696" y="315" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
               text-anchor="middle">сервисный токен</text>
 
         <!-- Node: counter-db -->
-        <rect x="824" y="144" width="120" height="76" rx="6" fill="#ffffff"/>
-        <rect x="824" y="144" width="120" height="76" rx="6" fill="rgba(45,49,66,0.045)" stroke="#4f5d75" stroke-width="1"/>
-        <rect x="832" y="152" width="24" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
-        <text x="844" y="161" fill="#4f5d75" font-size="7" font-family="'Roboto Mono', monospace"
+        <rect x="832" y="120" width="120" height="76" rx="6" fill="#ffffff"/>
+        <rect x="832" y="120" width="120" height="76" rx="6" fill="rgba(45,49,66,0.045)" stroke="#4f5d75" stroke-width="1"/>
+        <rect x="840" y="128" width="24" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+        <text x="852" y="137" fill="#4f5d75" font-size="7" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">DB</text>
-        <text x="884" y="182" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+        <text x="892" y="158" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
               text-anchor="middle">counter-db</text>
-        <text x="884" y="198" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+        <text x="892" y="174" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
               text-anchor="middle">PostgreSQL</text>
-        <text x="884" y="211" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+        <text x="892" y="187" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
               text-anchor="middle">надёжное хранение</text>
 
         <!-- Node: counter-redis -->
-        <rect x="824" y="304" width="120" height="76" rx="6" fill="#ffffff"/>
-        <rect x="824" y="304" width="120" height="76" rx="6" fill="rgba(45,49,66,0.045)" stroke="#4f5d75" stroke-width="1"/>
-        <rect x="832" y="312" width="40" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
-        <text x="852" y="321" fill="#4f5d75" font-size="7" font-family="'Roboto Mono', monospace"
+        <rect x="832" y="376" width="120" height="76" rx="6" fill="#ffffff"/>
+        <rect x="832" y="376" width="120" height="76" rx="6" fill="rgba(45,49,66,0.045)" stroke="#4f5d75" stroke-width="1"/>
+        <rect x="840" y="384" width="40" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+        <text x="860" y="393" fill="#4f5d75" font-size="7" font-family="'Roboto Mono', monospace"
               text-anchor="middle" letter-spacing="0.08em">КЭШ</text>
-        <text x="884" y="342" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+        <text x="892" y="414" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
               text-anchor="middle">counter-redis</text>
-        <text x="884" y="358" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+        <text x="892" y="430" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
               text-anchor="middle">кэш Redis</text>
-        <text x="884" y="371" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+        <text x="892" y="443" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
               text-anchor="middle">эфемерный</text>
 
         <!-- Legend -->
@@ -347,17 +358,18 @@
         <line x1="40" y1="586" x2="64" y2="586" stroke="#2e5aa8" stroke-width="1.2"/>
         <text x="72" y="590" fill="#4f5d75" font-size="8.5" font-family="'Roboto', sans-serif">GET</text>
 
-        <line x1="200" y1="586" x2="224" y2="586" stroke="#6b4a8a" stroke-width="1.2"/>
-        <text x="232" y="590" fill="#4f5d75" font-size="8.5" font-family="'Roboto', sans-serif">POST/PUT</text>
+        <line x1="140" y1="586" x2="164" y2="586" stroke="#bf4520" stroke-width="1.4"/>
+        <text x="172" y="590" fill="#4f5d75" font-size="8.5" font-family="'Roboto', sans-serif">POST/PUT · ЗАПИСЬ / СОБЫТИЯ</text>
 
-        <line x1="380" y1="586" x2="404" y2="586" stroke="#bf4520" stroke-width="1.4"/>
-        <text x="412" y="590" fill="#4f5d75" font-size="8.5" font-family="'Roboto', sans-serif">ЗАПИСЬ / СОБЫТИЯ</text>
+        <line x1="350" y1="586" x2="374" y2="586" stroke="#bf4520" stroke-width="1.2" stroke-dasharray="5,4"/>
+        <text x="382" y="590" fill="#4f5d75" font-size="8.5" font-family="'Roboto', sans-serif">ВСПОМОГАТЕЛЬНЫЙ ПОТОК</text>
 
-        <line x1="560" y1="586" x2="584" y2="586" stroke="#2e7d5b" stroke-width="1" stroke-dasharray="5,4"/>
-        <text x="592" y="590" fill="#4f5d75" font-size="8.5" font-family="'Roboto', sans-serif">ЧТЕНИЕ / ОТВЕТ</text>
+        <line x1="570" y1="586" x2="594" y2="586" stroke="#2e7d5b" stroke-width="1.2"/>
+        <text x="602" y="590" fill="#4f5d75" font-size="8.5" font-family="'Roboto', sans-serif">ЧТЕНИЕ / ОТВЕТ</text>
 
-        <line x1="720" y1="586" x2="744" y2="586" stroke="#2e5aa8" stroke-width="1" stroke-dasharray="5,4"/>
-        <text x="752" y="590" fill="#4f5d75" font-size="8.5" font-family="'Roboto', sans-serif">GET: КЭШ → БД</text>
+        <line x1="720" y1="586" x2="740" y2="586" stroke="#2e5aa8" stroke-width="1" stroke-dasharray="5,4"/>
+        <line x1="744" y1="586" x2="764" y2="586" stroke="#2e7d5b" stroke-width="1" stroke-dasharray="5,4"/>
+        <text x="772" y="590" fill="#4f5d75" font-size="8.5" font-family="'Roboto', sans-serif">GET: КЭШ → БД</text>
       </svg>
     </div>
   </div>

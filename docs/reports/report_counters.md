@@ -29,13 +29,21 @@ Nginx `:8081`. Потребители: `chat` отдаёт unread клиенту
 Исходник схемы — `img/counters-architecture.html`, экспорт —
 `img/counters-architecture.png`.
 
-Цвета: синий — GET, фиолетовый — POST/PUT, коралловый — запись/события,
-зелёный — чтение/ответ. Синий пунктир у `counter` — GET из кэша и fallback в БД.
+Цвета: синий — GET, коралловый — POST/PUT, запись и события, зелёный —
+чтение/ответ. Пунктир — вспомогательный поток: best-effort запись постов,
+outbox/relay и fallback GET в БД. У `counter` GET идёт cache-aside: сплошная
+синяя стрелка к `counter-redis`, сплошная зелёная — ответ из кэша; при промахе
+или недоступном Redis — пунктирные синяя и зелёная стрелки к `counter-db`
+и обратно.
 
-Пример: `POST /post/create` от клиента (фиолетовая стрелка) приходит в `app`;
-`app` порождает два write-потока (коралловые): `post.created/deleted` в RabbitMQ
-и `posts ±1` в counter. Для legacy `/dialog/send` цепочка другая:
-`app → chat → Tarantool → outbox → relay → counter`.
+Пример: `POST /post/create` от клиента (коралловая стрелка) приходит в `app`;
+`app` публикует `post.created` в RabbitMQ и best-effort обновляет `posts ±1`
+в counter. `post.deleted` в RabbitMQ не публикуется: удаление поста
+инвалидирует ленту и best-effort уменьшает счётчик. Для legacy `/dialog/send`
+цепочка другая: `app → chat → Tarantool → outbox → relay → counter`.
+v1-чат в RabbitMQ не публикует: `POST /v1/dialogs/.../messages` одной
+транзакцией пишет сообщение и `counter_outbox` в Tarantool, а relay доставляет
+событие в counter.
 
 Основные компоненты:
 
