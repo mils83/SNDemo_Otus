@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Архитектура сервиса counter</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Roboto:wght@400;500;600&family=Roboto+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #ffffff;
+      --color-ink:     #2d3142;
+      --color-muted:   #4f5d75;
+      --color-soft:    #5a6580;
+      --color-accent:  #bf4520;
+      --color-link:    #2e5aa8;
+      --font-sans:     'Roboto', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', serif;
+      --font-mono:     'Roboto Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1200px; width: 100%; }
+
+    .diagram-container { width: 100%; overflow-x: auto; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+
+    svg { width: 100%; min-width: 1000px; display: block; }
+
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">АРХИТЕКТУРА · COUNTER</p>
+    <h1>Сервис counter: компоненты и потоки</h1>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 1000 600" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="counter-service-architecture-title counter-service-architecture-desc">
+        <title id="counter-service-architecture-title">Архитектура сервиса counter</title>
+        <desc id="counter-service-architecture-desc">Принципиальная схема компонентов сервиса counter: внешние клиенты, Nginx, FastAPI API, store, пул counter-db, Redis-кэш, PostgreSQL counter-db и counter-redis; отдельно показаны потоки чтения и записи.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+        </defs>
+
+        <rect width="100%" height="100%" fill="#ffffff"/>
+
+        <!-- Service boundary -->
+        <rect x="360" y="96" width="440" height="300" rx="8"
+              fill="rgba(45,49,66,0.025)" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <rect x="376" y="100" width="160" height="12" rx="2" fill="#ffffff"/>
+        <text x="456" y="109" fill="#5a6580" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.12em">СЕРВИС COUNTER</text>
+
+        <!-- External clients -->
+        <rect x="32" y="170" width="140" height="160" rx="6" fill="#ffffff"/>
+        <rect x="32" y="170" width="140" height="160" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+        <rect x="40" y="178" width="52" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.22)" stroke-width="0.8"/>
+        <text x="66" y="187" fill="#5a6580" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">ВНЕШНИЕ</text>
+        <text x="102" y="208" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">клиенты</text>
+        <text x="102" y="232" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">app · posts ±1</text>
+        <text x="102" y="248" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">counter-relay · unread</text>
+        <text x="102" y="264" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">reconcile · fresh</text>
+        <text x="102" y="280" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">show_counters · чтение</text>
+
+        <!-- Nginx -->
+        <rect x="220" y="230" width="120" height="72" rx="6" fill="#ffffff"/>
+        <rect x="220" y="230" width="120" height="72" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="228" y="238" width="40" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="248" y="247" fill="#2d3142" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">EDGE</text>
+        <text x="280" y="270" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">Nginx :8081</text>
+        <text x="280" y="286" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">service-to-service</text>
+
+        <!-- API -->
+        <rect x="396" y="136" width="160" height="84" rx="6" fill="#ffffff"/>
+        <rect x="396" y="136" width="160" height="84" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="404" y="144" width="28" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="418" y="153" fill="#2d3142" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">API</text>
+        <text x="476" y="172" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">FastAPI API</text>
+        <text x="476" y="188" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">X-Service-Token</text>
+        <text x="476" y="201" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">normalize · GET / apply / set</text>
+        <text x="476" y="214" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">/healthz · /metrics</text>
+
+        <!-- Store -->
+        <rect x="396" y="272" width="160" height="96" rx="6" fill="#ffffff"/>
+        <rect x="396" y="272" width="160" height="96" rx="6" fill="rgba(191,69,32,0.06)" stroke="#bf4520" stroke-width="1"/>
+        <rect x="404" y="280" width="44" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
+        <text x="426" y="289" fill="#bf4520" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">STORE</text>
+        <text x="476" y="312" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">store</text>
+        <text x="476" y="328" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">idempotency · CAS</text>
+        <text x="476" y="341" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">batch transaction</text>
+        <text x="476" y="354" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">cache-aside</text>
+
+        <!-- DB pool -->
+        <rect x="608" y="136" width="168" height="84" rx="6" fill="#ffffff"/>
+        <rect x="608" y="136" width="168" height="84" rx="6" fill="rgba(45,49,66,0.035)" stroke="#4f5d75" stroke-width="1"/>
+        <rect x="616" y="144" width="52" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+        <text x="642" y="153" fill="#4f5d75" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">DB POOL</text>
+        <text x="692" y="176" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">counter-db pool</text>
+        <text x="692" y="192" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">ThreadedConnectionPool</text>
+        <text x="692" y="205" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">checkout timeout</text>
+
+        <!-- Cache -->
+        <rect x="608" y="272" width="168" height="96" rx="6" fill="#ffffff"/>
+        <rect x="608" y="272" width="168" height="96" rx="6" fill="rgba(45,49,66,0.035)" stroke="#4f5d75" stroke-width="1"/>
+        <rect x="616" y="280" width="44" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+        <text x="638" y="289" fill="#4f5d75" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">CACHE</text>
+        <text x="692" y="312" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">Redis cache</text>
+        <text x="692" y="328" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">HMGET value,version</text>
+        <text x="692" y="341" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">versioned Lua</text>
+        <text x="692" y="354" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">breaker 5s</text>
+
+        <!-- counter-db -->
+        <rect x="840" y="136" width="128" height="124" rx="6" fill="#ffffff"/>
+        <rect x="840" y="136" width="128" height="124" rx="6" fill="rgba(45,49,66,0.045)" stroke="#4f5d75" stroke-width="1"/>
+        <rect x="848" y="144" width="24" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+        <text x="860" y="153" fill="#4f5d75" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">DB</text>
+        <text x="904" y="180" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">counter-db</text>
+        <text x="904" y="196" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">PostgreSQL</text>
+        <text x="904" y="212" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">counters</text>
+        <text x="904" y="226" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">counter_commands</text>
+        <text x="904" y="240" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">PK · version</text>
+
+        <!-- counter-redis -->
+        <rect x="840" y="276" width="128" height="124" rx="6" fill="#ffffff"/>
+        <rect x="840" y="276" width="128" height="124" rx="6" fill="rgba(45,49,66,0.045)" stroke="#4f5d75" stroke-width="1"/>
+        <rect x="848" y="284" width="40" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+        <text x="868" y="293" fill="#4f5d75" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">CACHE</text>
+        <text x="904" y="320" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">counter-redis</text>
+        <text x="904" y="336" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">Redis</text>
+        <text x="904" y="352" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">counter:{ns}:{key}</text>
+        <text x="904" y="366" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">value · version</text>
+        <text x="904" y="380" fill="#4f5d75" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">TTL 300s</text>
+
+        <!-- Arrows -->
+        <line x1="172" y1="266" x2="219" y2="266" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="180" y="248" width="32" height="12" rx="2" fill="#ffffff"/>
+        <text x="196" y="257" fill="#4f5d75" font-size="8" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">HTTP</text>
+
+        <path d="M340,260 H412 Q420,260 420,252 V221"
+              fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="366" y="242" width="32" height="12" rx="2" fill="#ffffff"/>
+        <text x="382" y="251" fill="#4f5d75" font-size="8" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">HTTP</text>
+
+        <line x1="476" y1="220" x2="476" y2="271" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <path d="M556,300 H572 Q580,300 580,292 V188 Q580,180 588,180 H607"
+              fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="588" y="236" width="56" height="12" rx="2" fill="#ffffff"/>
+        <text x="616" y="245" fill="#4f5d75" font-size="8" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">SQL / TX</text>
+
+        <line x1="776" y1="180" x2="839" y2="180" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="784" y="162" width="32" height="12" rx="2" fill="#ffffff"/>
+        <text x="800" y="171" fill="#4f5d75" font-size="8" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">SQL</text>
+
+        <line x1="556" y1="320" x2="607" y2="320" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="566" y="302" width="40" height="12" rx="2" fill="#ffffff"/>
+        <text x="586" y="311" fill="#4f5d75" font-size="8" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">CACHE</text>
+
+        <line x1="776" y1="320" x2="839" y2="320" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+        <rect x="784" y="302" width="40" height="12" rx="2" fill="#ffffff"/>
+        <text x="804" y="311" fill="#4f5d75" font-size="8" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">HMGET</text>
+
+        <!-- Flow panels -->
+        <rect x="32" y="420" width="456" height="100" rx="4" fill="#ffffff" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <rect x="32" y="420" width="2" height="100" fill="#bf4520"/>
+        <text x="44" y="438" fill="#bf4520" font-size="7.5" font-family="'Roboto Mono', monospace"
+              letter-spacing="0.12em">ЗАПИСЬ · APPLY / INCREMENT / SET</text>
+        <text x="44" y="454" fill="#4f5d75" font-size="8.2" font-family="'Roboto', sans-serif">
+          1. API: service token → normalize → store
+        </text>
+        <text x="44" y="468" fill="#4f5d75" font-size="8.2" font-family="'Roboto', sans-serif">
+          2. store: INSERT counter_commands + UPSERT counters / CAS
+        </text>
+        <text x="44" y="482" fill="#4f5d75" font-size="8.2" font-family="'Roboto', sans-serif">
+          3. COMMIT → ответ; затем cache.set_many (best-effort)
+        </text>
+        <text x="44" y="496" fill="#4f5d75" font-size="8.2" font-family="'Roboto', sans-serif">
+          4. duplicate → сохранённый ответ; другой payload → 409
+        </text>
+
+        <rect x="512" y="420" width="456" height="100" rx="4" fill="#ffffff" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <rect x="512" y="420" width="2" height="100" fill="#2e5aa8"/>
+        <text x="524" y="438" fill="#2e5aa8" font-size="7.5" font-family="'Roboto Mono', monospace"
+              letter-spacing="0.12em">ЧТЕНИЕ · GET</text>
+        <text x="524" y="454" fill="#4f5d75" font-size="8.2" font-family="'Roboto', sans-serif">
+          1. API: normalize → store
+        </text>
+        <text x="524" y="468" fill="#4f5d75" font-size="8.2" font-family="'Roboto', sans-serif">
+          2. Redis HMGET → hit; иначе SELECT counters
+        </text>
+        <text x="524" y="482" fill="#4f5d75" font-size="8.2" font-family="'Roboto', sans-serif">
+          3. fill Redis versioned Lua; fresh=1 — сразу БД
+        </text>
+        <text x="524" y="496" fill="#4f5d75" font-size="8.2" font-family="'Roboto', sans-serif">
+          4. Redis down → breaker 5s → чтение из БД
+        </text>
+
+        <!-- Notes -->
+        <text x="32" y="548" fill="#5a6580" font-size="8" font-family="'Roboto', sans-serif">
+          Запись не 2PC: сначала COMMIT в counter-db, затем обновление кэша. Redis — кэш, не резерв.
+        </text>
+        <text x="32" y="566" fill="#5a6580" font-size="8" font-family="'Roboto', sans-serif">
+          counter_commands — журнал идемпотентности; version — защита кэша; counter-db down → записи 503, чтения из кэша.
+        </text>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>
