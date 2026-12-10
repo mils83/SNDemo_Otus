@@ -493,6 +493,10 @@ cache failures +17. Redis после эксперимента поднят, heal
 Ограничения плана: один писатель на домен, никакого dual-write, legacy — только
 фасад, rollback через feature flags и сохранение baseline до parity.
 
+UML-модель текущего состояния (use case, component, deployment и sequence
+auth/legacy/v1) — [`docs/architecture/current-state.md`](../architecture/current-state.md).
+Sequence v1-диалога и unread — кандидат на отдельную Fig. 2 в отчёте.
+
 ## 9. Ссылки на код, конфиги и скрипты
 
 | Файл | Что содержит |

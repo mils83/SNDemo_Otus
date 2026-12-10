@@ -1,0 +1,44 @@
+@startuml
+autonumber
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "Arial"
+skinparam shadowing false
+skinparam sequenceArrowColor #4F5D75
+skinparam sequenceLifeLineBorderColor #4F5D75
+skinparam sequenceParticipantBackgroundColor #FFFFFF
+skinparam sequenceParticipantBorderColor #2D3142
+skinparam databaseBackgroundColor #FFFFFF
+skinparam databaseBorderColor #4F5D75
+skinparam queueBackgroundColor #FFFFFF
+skinparam queueBorderColor #4F5D75
+skinparam noteBackgroundColor #FFFFFF
+skinparam noteBorderColor #4F5D75
+skinparam ArrowColor #4F5D75
+
+actor "Пользователь" as U
+participant "app (legacy)" as App
+database "Citus" as Citus
+queue "RabbitMQ" as MQ
+participant "feed worker" as Worker
+participant "ws" as WS
+database "Redis\nfeed cache" as Redis
+
+U -> App : POST /post/create\nAuthorization: Bearer JWT
+App -> Citus : INSERT post
+Citus --> App : id, seq
+App -> MQ : publish post.created
+App --> U : PostId
+
+MQ ->> Worker : post.created
+Worker -> Citus : read post + friends
+Citus --> Worker : post, friend_ids
+Worker -> Redis : materialize feeds
+Worker -> MQ : publish ws.events\npost.<user_id>
+MQ ->> WS : ws.events
+WS --> U : WebSocket /post/feed/posted
+
+note over App, MQ
+  Если RabbitMQ недоступен, app делает
+  синхронный fallback в Redis и ленты.
+end note
+@enduml
