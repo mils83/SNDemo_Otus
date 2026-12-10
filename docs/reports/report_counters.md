@@ -20,10 +20,12 @@ kill реплики, остановка Redis, остановка counter вме
 
 ![Схема места counter в стеке](img/counters-architecture.png)
 
-Рис. 1. Место `counter` в стеке: клиент ходит в `app` и `chat`, служебные скрипты —
-в `counter` через Nginx `:8081`; производители (чат через relay, app для постов)
-пишут в `counter`; отдельные `counter-db` и `counter-redis` не публикуют host-портов.
-Исходник схемы — `img/counters-architecture.html`, экспорт — `img/counters-architecture.png`.
+Рис. 1. Место `counter` в стеке: legacy REST (`/dialog/*`) — `app + Citus`, v1 REST
+(`/v1/dialogs/*`) — `chat + Tarantool`; лента постов идёт через RabbitMQ и worker/WS.
+Счётчики живут в отдельном `counter` с `counter-db`/`counter-redis`; снаружи —
+Nginx `:8081`. История диалогов переносится из Citus в Tarantool, обратной
+синхронизации нет. Исходник схемы — `img/counters-architecture.html`, экспорт —
+`img/counters-architecture.png`.
 
 Основные компоненты:
 
@@ -41,6 +43,11 @@ kill реплики, остановка Redis, остановка counter вме
 Сервис не публикует host-портов: `counter` доступен снаружи только через Nginx
 `http://localhost:8081`, а `counter-db`/`counter-redis` — только внутри compose-сети.
 Это отделяет внутренний service-to-service API от пользовательского трафика.
+
+Личные сообщения по умолчанию живут в Tarantool; Citus хранит baseline `messages`
+и историю для `DIALOGS_BACKEND=postgres`. Перенос `migrate_dialogs.py` идёт только
+из Citus в Tarantool; обратной синхронизации нет. RabbitMQ и worker/WS на схеме —
+существующий путь ленты постов; counter в нём не участвует.
 
 ## 2. Generic-модель и низкая связность
 
