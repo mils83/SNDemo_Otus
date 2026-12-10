@@ -65,6 +65,8 @@
 | `feed worker` | Citus, Redis, RabbitMQ | читает посты/друзей, пишет ленты, публикует `ws.events` |
 | `ws` | RabbitMQ | подписки на `ws.events` |
 | `counter` | `counter-db`, `counter-redis` | durable-значения и кэш |
+| `chat` | `counter` | читает unread для клиентских `/v1/.../unread` |
+| `scripts/show_counters.py`, `scripts/reconcile_counters.py` | `counter` | читают значения для отображения и `fresh=1`-сверки |
 
 Legacy- и v1-диалоги используют один `chat.store` и один выбранный
 `DIALOGS_BACKEND`, поэтому между ними нет отдельной синхронизации. Citus

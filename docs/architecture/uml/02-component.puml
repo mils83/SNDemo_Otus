@@ -44,7 +44,8 @@ note right of Chat
 end note
 
 note bottom of Counter
-  Хранилища и зависимости —
-  в таблице ниже.
+  Хранилища — в таблице ниже.
+  Потребители: chat (unread API),
+  show_counters.py, reconcile (fresh).
 end note
 @enduml

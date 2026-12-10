@@ -23,9 +23,10 @@ kill реплики, остановка Redis, остановка counter вме
 Рис. 1. Место `counter` в стеке: legacy REST (`/dialog/*`) — `app + Citus`, v1 REST
 (`/v1/dialogs/*`) — `chat + Tarantool`; лента постов идёт через RabbitMQ и worker/WS.
 Счётчики живут в отдельном `counter` с `counter-db`/`counter-redis`; снаружи —
-Nginx `:8081`. История диалогов переносится из Citus в Tarantool, обратной
-синхронизации нет. Исходник схемы — `img/counters-architecture.html`, экспорт —
-`img/counters-architecture.png`.
+Nginx `:8081`. Потребители: `chat` отдаёт unread клиенту, `show_counters.py` и
+`reconcile_counters.py` читают counter напрямую. История диалогов переносится из
+Citus в Tarantool, обратной синхронизации нет. Исходник схемы —
+`img/counters-architecture.html`, экспорт — `img/counters-architecture.png`.
 
 Основные компоненты:
 
@@ -122,6 +123,14 @@ versioned-кэша. `counter` не импортирует код чата, не 
 Коды: `401` — нет/неверный service token, `409` — конфликт идемпотентности или
 `expected_version`, `422` — невалидное тело/параметры, `503` — недоступна
 `counter-db` (недоступность Redis сама по себе 503 не даёт).
+
+Потребители счётчиков:
+
+- `chat` читает `unread` для `/v1/dialogs/{id}/unread` и `/v1/users/me/unread`;
+  клиент получает значение через chat, а не напрямую из counter;
+- `scripts/show_counters.py` читает значения для отображения;
+- `scripts/reconcile_counters.py` читает `fresh=1` для сверки;
+- `app` счётчики не читает: он только пишет `posts:{author}` best-effort.
 
 ### 4.2. Модель данных и идемпотентность
 
