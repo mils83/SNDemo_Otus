@@ -466,7 +466,34 @@ cache failures +17. Redis после эксперимента поднят, heal
 - Секреты, mTLS, сетевые политики и ограничение `/metrics` — обязательные шаги перед
   выкладкой за пределы лаборатории.
 
-## 8. Ссылки на код, конфиги и скрипты
+## 8. План модернизации: вывод legacy-сегмента
+
+**Статус:** предложено, не запланировано; в рамках текущего ДЗ код и стенд не
+меняются. Полный дизайн — [план модернизации](../superpowers/specs/2026-12-10-legacy-decommission-design.md).
+
+Текущий блокер — не диалоги, а auth/users и посты:
+
+- legacy `/dialog/*` — фасад в `chat` v1; оба пути используют один `chat.store`
+  и один `DIALOGS_BACKEND`, поэтому синхронизация между legacy и v1 не нужна;
+- `/login`, регистрация и таблица `users` остаются в монолите; `chat` для 404
+  получателя и старых токенов ходит в Citus `users`;
+- посты и счётчик постов живут в монолите; отдельного v1 API постов нет;
+- Citus `messages` — baseline, Tarantool — основной backend; перенос
+  `migrate_dialogs.py` идёт только Citus → Tarantool.
+
+Порядок вывода:
+
+1. `user-service`: users, friends, login/register, JWT/JWKS — блокирующий этап.
+2. `post-service`: posts + outbox; лента и счётчик получают события; legacy
+   `/post/*` — фасад.
+3. `chat` без запросов в Citus `users`; удаление `/dialog/*`; cutover
+   Citus `messages` → Tarantool.
+4. Вывод монолита после подтверждённой parity.
+
+Ограничения плана: один писатель на домен, никакого dual-write, legacy — только
+фасад, rollback через feature flags и сохранение baseline до parity.
+
+## 9. Ссылки на код, конфиги и скрипты
 
 | Файл | Что содержит |
 | --- | --- |
