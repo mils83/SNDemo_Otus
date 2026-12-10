@@ -18,26 +18,12 @@
 - обслуживает два независимых производителя без знания их доменной модели;
 - масштабируется репликами и деградирует предсказуемо при отказах Redis/PostgreSQL.
 
-```text
-клиент (curl/scripts; JWT для app/chat, service token для counter)
-  │
-  ├──► chat :8000 ──► Tarantool-1/2
-  │       │            messages, read_state, counter_outbox
-  │       ├── read/unread (REST, JWT) ─────────────┐
-  │       └── outbox ──► counter-relay ────────────┤
-  │                                                ▼
-  ├──► nginx :8081 (X-Service-Token) ───────► counter :8000
-  │                                                │
-  │                                                ├──► counter-redis (кэш)
-  │                                                └──► counter-db (PostgreSQL)
-  │
-  └──► nginx :8080 ──► app :8000 ──► Citus (users, friends, posts)
-                          └── posts:{author} ±1 (best-effort) ──► counter :8000
-```
+![Схема места counter в стеке](img/counters-architecture.png)
 
 Рис. 1. Место `counter` в стеке: клиент ходит в `app` и `chat`, производители — в
 `counter`; снаружи сервис доступен только через Nginx `:8081`, внутри сети — как
 `counter:8000`; отдельные `counter-db` и `counter-redis` не публикуют host-портов.
+Исходник схемы — `img/counters-architecture.html`, экспорт — `img/counters-architecture.png`.
 
 Основные компоненты:
 
