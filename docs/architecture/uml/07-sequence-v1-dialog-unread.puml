@@ -53,7 +53,9 @@ note over Chat
 end note
 
 note over Counter
-  Команда обновляет counter-db
-  и counter-redis; ответ идемпотентен.
+  GET: counter-redis, при промахе/сбое —
+  counter-db, затем заполнение кэша.
+  Запись: сначала counter-db, после
+  коммита — counter-redis. Ответ идемпотентен.
 end note
 @enduml

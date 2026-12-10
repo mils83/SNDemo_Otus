@@ -24,11 +24,18 @@ kill реплики, остановка Redis, остановка counter вме
 (`/v1/dialogs/*`) — `chat + Tarantool`; лента постов идёт через RabbitMQ и worker/WS.
 Счётчики живут в отдельном `counter` с `counter-db`/`counter-redis`; снаружи —
 Nginx `:8081`. Потребители: `chat` отдаёт unread клиенту, `show_counters.py` и
-`reconcile_counters.py` читают counter напрямую. Цвета: синий — входящие,
-зелёный — исходящие, коралловый — основная запись, янтарный — резерв/кэш.
-История диалогов переносится из Citus в Tarantool, обратной синхронизации нет.
+`reconcile_counters.py` читают counter напрямую. История диалогов переносится
+из Citus в Tarantool, обратной синхронизации нет.
 Исходник схемы — `img/counters-architecture.html`, экспорт —
 `img/counters-architecture.png`.
+
+Цвета: синий — GET, фиолетовый — POST/PUT, коралловый — запись/события,
+зелёный — чтение/ответ. Синий пунктир у `counter` — GET из кэша и fallback в БД.
+
+Пример: `POST /post/create` от клиента (фиолетовая стрелка) приходит в `app`;
+`app` порождает два write-потока (коралловые): `post.created/deleted` в RabbitMQ
+и `posts ±1` в counter. Для legacy `/dialog/send` цепочка другая:
+`app → chat → Tarantool → outbox → relay → counter`.
 
 Основные компоненты:
 
@@ -176,6 +183,10 @@ counter_commands(idempotency_key PRIMARY KEY, payload_hash, payload jsonb,
   `WHERE (namespace, key) IN (...)`, затем pipeline-заполнение.
 - `fresh=1` у GET-эндпоинтов обходит кэш и читает PostgreSQL: этим пользуется
   reconciliation, чтобы не сверяться с устаревшим кэшем.
+- GET-чтение идёт cache-aside: сначала `counter-redis`; при промахе или
+  недоступном Redis — `counter-db`, затем заполнение кэша. Запись — наоборот:
+  сначала транзакция в `counter-db`, после коммита обновление/инвалидация
+  `counter-redis`. Это не 2PC и не «резервная копия»: кэш производный.
 
 | Отказ | Поведение |
 | --- | --- |
