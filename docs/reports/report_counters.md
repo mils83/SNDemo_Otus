@@ -1,50 +1,19 @@
 # Отчёт по ДЗ «Сервис счётчиков»
 
-Сервис `counter` — stateless-приложение на FastAPI: хранит целочисленные счётчики
-в PostgreSQL, кэширует горячие чтения в Redis и принимает идемпотентные команды
-от производителей. Согласованность с источниками истины держится на оркестрированной
-SAGA: чат одной транзакцией Tarantool пишет сообщение и событие для счётчика, relay
-доставляет событие, а сверка по команде исправляет расхождения. В базовом прогоне
-на стенде сервис обработал 64 091 запрос за 90 секунд без ошибок; отдельно проверены
-kill реплики, остановка Redis, остановка counter вместе с relay и порча значения
-с последующей починкой сверкой.
+В рамках работы над ДЗ был разработан сервис `counter` — stateless-приложение на FastAPI: хранит целочисленные счётчики в PostgreSQL, кэширует горячие чтения в Redis и принимает идемпотентные команды от производителей. Согласованность с источниками истины держится на оркестрированной SAGA: чат одной транзакцией Tarantool пишет сообщение и событие для счётчика, relay доставляет событие, а сверка по команде исправляет расхождения. В базовом прогоне на стенде сервис обработал 64 091 запрос за 90 секунд без ошибок; отдельно проверены kill реплики, остановка Redis, остановка counter вместе с relay и порча значения с последующей починкой механизмом сверки.
 
-## 1. Цель и место сервиса в архитектуре
+## Постановка цели
 
-Цель ДЗ — показать высоконагруженный доменно-нейтральный сервис счётчиков, который:
+Цель, которую я поставил перед собой - разработать и встроить высоконагруженный доменно-нейтральный сервис счётчиков, который:
 
-- хранит и отдаёт целочисленные значения по паре `(namespace, key)`;
+- хранит и отдаёт целочисленные значения по паре `(namespace, key)` - такая реализация была выбрана для того, чтобы обеспечить доменную нейтральность и возможность переиспользования в разных блоках приложения;
 - сводит счётчик с реальным состоянием через SAGA, outbox и сверку;
-- обслуживает два независимых производителя без знания их доменной модели;
+- обслуживает несколько независимых производителей без знания их доменной модели, хранит данные в разрезе разных доментов а также обеспечивает обслуживание массовых запросов потребителей с достаточной скоростью, за счёт кеширования в Redis;
 - масштабируется репликами; отказы Redis/PostgreSQL разобраны в разделе 4.3.
 
-![Схема места counter в стеке](img/counters-architecture.png)
+## Архитектура решения
 
-Рис. 1. Место `counter` в стеке: legacy REST (`/dialog/*`) — `app + Citus`,
-v1 REST (`/v1/dialogs/*`) — `chat + Tarantool`. Счётчики живут в отдельном
-`counter` с `counter-db`/`counter-redis`; снаружи — Nginx `:8081`. Потребители:
-`chat` отдаёт unread клиенту, `show_counters.py` и `reconcile_counters.py`
-читают counter напрямую. История диалогов переносится из Citus в Tarantool,
-обратной синхронизации нет. Исходник схемы — `img/counters-architecture.html`,
-экспорт — `img/counters-architecture.png`.
-
-Цвета: синий — GET, коралловый — POST/PUT, запись и события, зелёный —
-чтение/ответ. Пунктир — вспомогательный поток: best-effort запись постов,
-outbox/relay и fallback GET в БД. У `counter` GET идёт cache-aside: сплошная
-синяя стрелка к `counter-redis`, сплошная зелёная — ответ из кэша; при промахе
-или недоступном Redis — пунктирные синяя и зелёная стрелки к `counter-db`
-и обратно.
-
-Пример: `POST /post/create` от клиента (коралловая стрелка) приходит в `app`;
-`app` best-effort обновляет `posts ±1` в counter. Публикация `post.created`
-в RabbitMQ относится к ленте и на схеме не показана. `post.deleted` в RabbitMQ
-не публикуется: удаление поста инвалидирует ленту и best-effort уменьшает
-счётчик. Для legacy `/dialog/send` цепочка другая:
-`app → chat → Tarantool → outbox → relay → counter`. v1-чат в RabbitMQ
-не публикует: `POST /v1/dialogs/.../messages` одной транзакцией пишет
-сообщение и `counter_outbox` в Tarantool, а relay доставляет событие
-в counter.
-
+![Принципиальная схема сервиса](img/counter-service-architecture.png)
 Основные компоненты:
 
 | Компонент | Роль |
@@ -58,21 +27,46 @@ outbox/relay и fallback GET в БД. У `counter` GET идёт cache-aside: с�
 | `counter_client.py` | общий HTTP-клиент производителей, без доменных знаний |
 | `nginx :8081` | внешняя точка входа counter: resolver, retry, `X-Upstream` |
 
-Сервис не публикует host-портов: `counter` доступен снаружи только через Nginx
-`http://localhost:8081`, а `counter-db`/`counter-redis` — только внутри compose-сети.
-Это отделяет внутренний service-to-service API от пользовательского трафика.
+Сервис не публикует host-портов: `counter` доступен снаружи только через Nginx `http://localhost:8081`, а `counter-db`/`counter-redis` — только внутри compose-сети. Это отделяет внутренний service-to-service API от пользовательского трафика.
 
-Личные сообщения по умолчанию живут в Tarantool; Citus хранит baseline `messages`
-и историю для `DIALOGS_BACKEND=postgres`. Перенос `migrate_dialogs.py` идёт только
-из Citus в Tarantool; обратной синхронизации нет. RabbitMQ и worker/WS —
-отдельный поток ленты постов; в схему счётчиков он не входит, counter в нём
-не участвует.
+## Встраивание в имеющийся проект
 
-## 2. Generic-модель и низкая связность
+![Схема места counter в стеке](img/counters-architecture.png)
 
-Счётчик — это `(namespace, key) → bigint` плюс `version` для optimistic locking и
-versioned-кэша. `counter` не импортирует код чата, не ходит в Tarantool и не знает,
-что означает ключ: он принимает namespace, ключ и целочисленную дельту.
+Рис. 2. Размещение `counter` в стеке
+
+Производители (producers):
+
+- вызов legacy метода `/dialog/*` на `app` параллельно с фиксацией состояния поста, отправляет POST на сервис `counter` для инкремента или декремента счётчика непрочитанных постов.
+- обращение к методу `/v1/dialogs/*` в `chat` тоже отправляет событие фиксации нового значения счётчика личных сообщений через `counter-relay`.
+
+Счётчики живут в отдельном `counter` с `counter-db`/`counter-redis`; снаружи — Nginx `:8081`.
+
+Потребители:
+
+- `chat` отдаёт значение счётчика непрочтённых клиенту
+- `show_counters.py` и `reconcile_counters.py` читают counter напрямую.
+
+Маршруты с цветовой индикацией: синий — GET, красный — POST/PUT, запись и события, зелёный — чтение/ответ. Пунктир — вспомогательный поток: best-effort запись постов, outbox/relay и fallback GET в БД. У `counter` GET идёт cache-aside: сплошная синяя стрелка к `counter-redis`, сплошная зелёная — ответ из кэша; при промахе или недоступном Redis — пунктирные синяя и зелёная стрелки к `counter-db`
+и обратно.
+
+Пример:
+
+`POST /post/create` от клиента (красная стрелка) приходит в `app`; `app` best-effort обновляет `posts ±1` в counter.
+`POST post.deleted` инвалидирует ленту и best-effort уменьшает счётчик. 
+Для legacy `/dialog/send` цепочка другая:
+app &rarr; chat &rarr; Tarantool &rarr; outbox &rarr; relay &rarr; counter.
+
+`POST /v1/dialogs/.../messages` одной транзакцией пишет
+сообщение и `counter_outbox` в Tarantool, а relay доставляет событие
+в counter.
+
+## Устройство счётчика
+
+Счётчик представляет собой  `(namespace, key)` &rarr; `bigint` плюс `version` для оптимистичной блокировки и версионного кэша. `counter` не импортирует код чата, не ходит в Tarantool и не знает,
+что означает ключ: он принимает namespace, ключ и целочисленную дельту. Такая организация позволяет обеспечить низкую связность сервиса и простое встраивание в работу новых сервисов, при необходимости.
+
+Обслуживаемые компоненты:
 
 | Производитель | Namespace | Ключ | Смысл |
 | --- | --- | --- | --- |
@@ -82,10 +76,8 @@ versioned-кэша. `counter` не импортирует код чата, не 
 
 Правила модели:
 
-- `namespace` — `^[a-z][a-z0-9_.-]{0,63}$`; `key` — 1..200 символов из
-  `[A-Za-z0-9_.:-]`, без запятых и слэшей (безопасно для path и `keys=a,b`);
-- ключ регистронезависим: на входе API он приводится к нижнему регистру, в БД, кэше
-  и ответах хранится каноническая форма (`User42` → `user42`); `namespace` и
+- `namespace` — `^[a-z][a-z0-9_.-]{0,63}$`; `key` — 1..200 символов из диапазона символов  `[A-Za-z0-9_.:-]`, без запятых и слэшей (безопасно для path и `keys=a,b`);
+- ключ регистронезависим: на входе API он приводится к нижнему регистру, в БД, кэше  и ответах хранится каноническая форма (`User42` &rarr; `user42`); `namespace` и
   `idempotency_key` не нормализуются;
 - `value` — `bigint`, отрицательные значения допустимы; UI чата клампит
   `max(0, value)`;
@@ -176,9 +168,9 @@ counter_commands(idempotency_key PRIMARY KEY, payload_hash, payload jsonb,
 
 - Ключ кэша — `counter:{namespace}:{key}`, значение — Redis hash `{value, version}`,
   TTL `COUNTER_CACHE_TTL=300` секунд.
-- Чтение — cache-aside: `HMGET`; промах → `SELECT` из PostgreSQL → заполнение через
+- Чтение — cache-aside: `HMGET`; промах &rarr; `SELECT` из PostgreSQL &rarr; заполнение через
   Lua, которое пишет значение, только если `version` не меньше уже лежащей в кэше.
-  Это защищает от гонки «промах → старый SELECT → запись поверх свежего».
+  Это защищает от гонки «промах &rarr; старый SELECT &rarr; запись поверх свежего».
 - Запись после коммита обновляет кэш тем же versioned-Lua. Если заполнение не
   удалось или breaker уже открыт, ключи запоминаются в dirty-наборе: при первой
   cache-операции после закрытия breaker они удаляются одним batch `DEL` до
@@ -402,7 +394,7 @@ cache failures +17. Redis после эксперимента поднят, heal
 
 ### 6.6. Посты и регрессия
 
-- Posts: create → `posts:{author}` +1, delete → −1; при сбое counter расхождение
+- Posts: create &rarr; `posts:{author}` +1, delete &rarr; −1; при сбое counter расхождение
   чинится `reconcile_counters.py --namespace posts`.
 - `pytest tests/` в `app` — **209 passed, 7 skipped** (7 skipped — DB-тесты
   counter, которым нужен `COUNTER_DB_HOST`); те же 7 тестов в контейнере
@@ -431,7 +423,7 @@ cache failures +17. Redis после эксперимента поднят, heal
   (`fixed=5`, `remaining=0`), повторное `fresh=1`-чтение вернуло 0.
 - **Сверка unread.** После сценариев verify: `checked=2 drifted=0
   remaining=0 counter_drift=0`.
-- **Таймауты `counter-db`.** На соединении пула `SHOW statement_timeout` → `5s`.
+- **Таймауты `counter-db`.** На соединении пула `SHOW statement_timeout` &rarr; `5s`.
 
 ## 7. Ограничения и заметки для production
 
@@ -509,7 +501,7 @@ cache failures +17. Redis после эксперимента поднят, heal
 | `counter_client.py` | HTTP-клиент производителей |
 | `chat/main.py` | read/unread API чата с fallback на фактический подсчёт |
 | `chat/store.py` | `read_state`, `counter_outbox`, UDF-вызовы |
-| `chat/relay.py` | relay outbox → counter, backoff, DLQ, метрики `:9101` |
+| `chat/relay.py` | relay outbox &rarr; counter, backoff, DLQ, метрики `:9101` |
 | `tarantool/init.lua` | `dialog_send`, `dialog_mark_read`, `dialog_unread*`, outbox |
 | `docker-compose.yml` | `counter-db`, `counter-redis`, `counter`, `counter-relay` |
 | `fault-tolerance/nginx/nginx.conf` | listener `:8081`, `counter_backend`, retry |
