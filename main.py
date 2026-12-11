@@ -1,7 +1,9 @@
-from fastapi import FastAPI, HTTPException, Depends, Query, Response, status
+from fastapi import FastAPI, HTTPException, Depends, Query, Request, Response, status
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from pydantic import BaseModel
 from datetime import date
+import logging
+import time
 from typing import Optional, Union
 from uuid import uuid4, UUID
 from jose import jwt, JWTError
@@ -9,12 +11,17 @@ from prometheus_client import Counter, Histogram, generate_latest, CONTENT_TYPE_
 import psycopg2.errors
 from database import get_db_connection, put_db_connection, _POOL_STATS
 from auth import get_password_hash, verify_password, create_access_token, SECRET_KEY, ALGORITHM
+from request_id import RequestIdMiddleware
 import feed_cache
 import mq
-import dialog_store
+import chat_client
 
+
+logging.basicConfig(level=logging.INFO,
+                    format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 app = FastAPI(title="Social Network Skeleton")
+app.add_middleware(RequestIdMiddleware)
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login")
 
 # Метрики ДЗ «Онлайн-обновление ленты»: очередь и fallback публикаций.
@@ -23,6 +30,13 @@ FEED_PUBLISH_FALLBACK = Counter(
     "feed_publish_fallback_total", "Публикаций в RabbitMQ с fallback на sync fan-out")
 FEED_PUBLISH_SECONDS = Histogram(
     "feed_publish_seconds", "Время публикации события поста в RabbitMQ")
+
+# Метрики фасада ДЗ «Масштабируемая подсистема диалогов»: прокси в чат-сервис.
+DIALOG_PROXY_REQUESTS = Counter(
+    "dialog_proxy_requests_total", "Запросы фасада старого API диалогов",
+    ["op", "status"])
+DIALOG_PROXY_SECONDS = Histogram(
+    "dialog_proxy_seconds", "Время прокси-запросов фасада диалогов", ["op"])
 
 # Pydantic модели для валидации
 class UserCreate(BaseModel):
@@ -452,10 +466,9 @@ def post_feed(
 
 
 # ----------------------------------------------------------------------------
-# ДЗ «Масштабируемая подсистема диалогов»: send/list по спеке Otus.
-# Таблица messages распределена в Citus по dialog_id (отсортированная пара),
-# поэтому оба запроса — single-shard router. Отправитель/владелец диалога —
-# текущий пользователь из токена (get_current_user_id).
+# ДЗ «Масштабируемая подсистема диалогов»: старый API /dialog/* — прокси-фасад
+# в чат-сервис. JWT и X-Request-Id пробрасываются как есть; 404 получателя
+# проверяется в монолите до прокси (приоритет над 503).
 # ----------------------------------------------------------------------------
 
 class DialogSend(BaseModel):
@@ -466,6 +479,7 @@ class DialogSend(BaseModel):
 def dialog_send(
     user_id: int,
     body: DialogSend,
+    request: Request,
     current_user_id: int = Depends(get_current_user_id),
 ):
     """Отправка сообщения пользователю user_id в диалог пары (текущий, user_id)."""
@@ -473,26 +487,51 @@ def dialog_send(
     cursor = conn.cursor()
     try:
         # FK из распределённой messages в локальную users Citus не поддерживает —
-        # существование получателя проверяем здесь.
+        # существование получателя проверяем здесь, до прокси (404 важнее 503).
         cursor.execute("SELECT id FROM users WHERE id = %s", (user_id,))
         if not cursor.fetchone():
             raise HTTPException(status_code=404, detail="User not found")
     finally:
         cursor.close()
         put_db_connection(conn)
+    # Старый контракт важнее порядка прокси: self-send — 400 ещё до чата,
+    # даже если хранилище недоступно (иначе клиент получил бы 503).
+    if user_id == current_user_id:
+        DIALOG_PROXY_REQUESTS.labels(op="send", status="self").inc()
+        raise HTTPException(
+            status_code=400, detail="Нельзя отправить сообщение самому себе")
+    auth_header = request.headers.get("authorization", "")
+    started = time.perf_counter()
     try:
-        outcome = dialog_store.send(current_user_id, user_id, body.text)
-    except dialog_store.BackendUnavailable:
+        proxy_status, payload = chat_client.proxy_send(
+            user_id, body.text, auth_header)
+    except chat_client.ChatUnavailable:
+        DIALOG_PROXY_REQUESTS.labels(op="send", status="unavailable").inc()
         raise HTTPException(status_code=503, detail="Dialog storage unavailable")
-    if outcome == "self":
-        raise HTTPException(status_code=400, detail="Нельзя отправить сообщение самому себе")
-    if outcome != "ok":
-        raise HTTPException(status_code=500, detail="Dialog storage error")
-    return {"message": "Сообщение отправлено"}
+    finally:
+        DIALOG_PROXY_SECONDS.labels(op="send").observe(
+            time.perf_counter() - started)
+    if proxy_status == 201:
+        DIALOG_PROXY_REQUESTS.labels(op="send", status="ok").inc()
+        return {"message": "Сообщение отправлено"}
+    if proxy_status == 400:
+        DIALOG_PROXY_REQUESTS.labels(op="send", status="self").inc()
+        raise HTTPException(
+            status_code=400,
+            detail=payload.get("detail", "Нельзя отправить сообщение самому себе"))
+    if proxy_status == 404:
+        DIALOG_PROXY_REQUESTS.labels(op="send", status="not_found").inc()
+        raise HTTPException(status_code=404, detail="User not found")
+    DIALOG_PROXY_REQUESTS.labels(op="send", status="error").inc()
+    raise HTTPException(status_code=500, detail="Dialog storage error")
 
 
 @app.get("/dialog/{user_id}/list")
-def dialog_list(user_id: int, current_user_id: int = Depends(get_current_user_id)):
+def dialog_list(
+    user_id: int,
+    request: Request,
+    current_user_id: int = Depends(get_current_user_id),
+):
     """Диалог между текущим пользователем и user_id, хронологически (старые сверху)."""
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -503,10 +542,21 @@ def dialog_list(user_id: int, current_user_id: int = Depends(get_current_user_id
     finally:
         cursor.close()
         put_db_connection(conn)
+    auth_header = request.headers.get("authorization", "")
+    started = time.perf_counter()
     try:
-        return dialog_store.list_messages(current_user_id, user_id)
-    except dialog_store.BackendUnavailable:
+        messages = chat_client.proxy_list(current_user_id, user_id, auth_header)
+    except chat_client.ChatUnavailable:
+        DIALOG_PROXY_REQUESTS.labels(op="list", status="unavailable").inc()
         raise HTTPException(status_code=503, detail="Dialog storage unavailable")
+    finally:
+        DIALOG_PROXY_SECONDS.labels(op="list").observe(
+            time.perf_counter() - started)
+    DIALOG_PROXY_REQUESTS.labels(op="list", status="ok").inc()
+    # v1 отдаёт newest-first с id/created_at; старый API — хронологически
+    # и только from/to/text.
+    return [{"from": m["from"], "to": m["to"], "text": m["text"]}
+            for m in reversed(messages)]
 
 
 if __name__ == "__main__":
