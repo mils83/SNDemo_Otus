@@ -26,7 +26,11 @@ docker compose --profile monitoring up -d --build
 
 | Сервис | Адрес (локально) | Назначение |
 | --- | --- | --- |
-| app (REST API) | http://localhost:8000 | FastAPI, Swagger UI `/docs`; пользователи, друзья, посты, лента |
+| app (REST API) | внутри сети `app:8000`; снаружи — через nginx `http://localhost:8080` | FastAPI, Swagger UI `/docs`; пользователи, друзья, посты, лента. Портов не публикует: при `--scale app=N` доступен только через nginx |
+| nginx | http://localhost:8080 | единая точка входа в app: балансировка инстансов, retry, заголовок `X-Upstream` |
+| haproxy | stats http://localhost:8404/stats; внутри сети `haproxy:5432` (rw) и `haproxy:5433` (ro) | единая точка входа в БД для app: запись в координатор, чтение с реплик |
+| coordinator-replica-1 | внутри сети `coordinator-replica-1:5432` | потоковый стендбай координатора (только чтение) |
+| coordinator-replica-2 | внутри сети `coordinator-replica-2:5432` | потоковый стендбай координатора (только чтение) |
 | chat (v1 API) | http://localhost:8100 | чат-сервис, Swagger UI `/docs`; при `--scale chat=N` — порты 8100-8102 |
 | coordinator | localhost:5432 | координатор Citus; `users/friends/posts`; `messages` — baseline для `DIALOGS_BACKEND=postgres` |
 | tarantool-1 | localhost:3301 | первый шард хранилища сообщений |
@@ -39,6 +43,13 @@ docker compose --profile monitoring up -d --build
 
 Внутри compose-сети чат-сервис доступен как `http://chat:8000`, узлы Tarantool — как
 `tarantool-1:3301` и `tarantool-2:3301`.
+
+Внешний вход в API — только `http://localhost:8080` (nginx); `app` портов не
+публикует. Внутри контейнера `app` приложение по-прежнему слушает
+`localhost:8000` (это сам app), поэтому `docker compose exec app ...`, тесты и
+скрипты, запускаемые внутри контейнера, используют 8000. Адрес
+`http://localhost:8000` в примерах прошлых разделов — исторический (когда app
+публиковал порт); снаружи вместо него используйте `http://localhost:8080`.
 
 `monitoring/prometheus.yml` смонтирован файлом. Если конфиг менялся, одного
 `docker compose up -d` недостаточно: контейнер сохраняет старый inode и продолжает
@@ -141,7 +152,7 @@ docker compose exec app python scripts/rebuild_feeds.py [--user-id N]
 docker compose exec app python scripts/measure_feed.py --requests 200
 ```
 
-Эндпоинты (Bearer JWT, Swagger UI: `http://localhost:8000/docs`):
+Эндпоинты (Bearer JWT, Swagger UI: `http://localhost:8080/docs`):
 
 - `PUT /friend/add/{user_id}` (алиас `/friend/set/{user_id}`)
 - `PUT /friend/delete/{user_id}`
@@ -182,7 +193,7 @@ Redis работает без persistence: после рестарта конт�
 docker compose exec -T coordinator psql -U postgres -d social_network < scripts/dialog_schema.sql
 ```
 
-Эндпоинты (Bearer JWT; Swagger UI: `http://localhost:8000/docs`):
+Эндпоинты (Bearer JWT; Swagger UI: `http://localhost:8080/docs`):
 
 - `POST /dialog/{user_id}/send`, body `{"text": "..."}` — отправить сообщение; 400 — самому
   себе, 404 — получатель не найден.
@@ -255,10 +266,10 @@ docker compose up -d --scale ws=3 --scale worker=4
 Authorization: Bearer <access_token>
 ```
 
-Скрипты запускаются внутри контейнера `app`; их дефолты рассчитаны на имена сервисов
-compose (`API_URL=http://localhost:8000`, `WS_URL=ws://ws:8000/post/feed/posted`). Вне
-Docker задайте их явно: `API_URL=http://localhost:8000` и
-`WS_URL=ws://localhost:8001/post/feed/posted`.
+Скрипты запускаются внутри контейнера `app`; их дефолты рассчитаны на это
+окружение: `API_URL=http://localhost:8000` — сам app, `WS_URL=ws://ws:8000/post/feed/posted` —
+сервис `ws` в compose-сети. При запуске вне Docker задайте адреса явно:
+`API_URL=http://localhost:8000` и `WS_URL=ws://localhost:8001/post/feed/posted`.
 
 ```bash
 # сквозная проверка доставки: B/C получают событие, D — нет; две вкладки;
@@ -406,7 +417,7 @@ docker compose up -d tarantool-1 tarantool-2
 
 | Сервис | Адрес (локально) | Назначение |
 | --- | --- | --- |
-| app | http://localhost:8000 | монолит: users/friends/posts/feed; старый API `/dialog/*` — фасад |
+| app | http://localhost:8080 (через nginx); внутри сети `app:8000` | монолит: users/friends/posts/feed; старый API `/dialog/*` — фасад |
 | chat | http://localhost:8100 | чат-сервис, v1 API; Swagger UI `/docs` |
 | tarantool-1 | localhost:3301 | первый шард хранилища сообщений |
 | tarantool-2 | localhost:3302 | второй шард хранилища сообщений |
@@ -440,11 +451,11 @@ docker compose --profile monitoring up -d --build
 
 ```bash
 # 1. Регистрация и логин — в монолите: пользователями владеет app
-curl -s -X POST http://localhost:8000/user/register \
+curl -s -X POST http://localhost:8080/user/register \
   -H 'Content-Type: application/json' \
   -d '{"username":"alice","password":"testpass123","first_name":"Alice","last_name":"Chat","birth_date":"1990-01-01","gender":"female"}'
 
-TOKEN=$(curl -s -X POST http://localhost:8000/login \
+TOKEN=$(curl -s -X POST http://localhost:8080/login \
   -d 'username=alice&password=testpass123' | python -c \
   "import sys, json; print(json.load(sys.stdin)['access_token'])")
 
@@ -470,7 +481,7 @@ curl -s "http://localhost:8100/v1/dialogs/2/messages?limit=50&before_id=100" \
 
 ```bash
 curl -si -H "Authorization: Bearer $TOKEN" -H 'X-Request-Id: demo-12345' \
-  http://localhost:8000/dialog/2/list | grep -i x-request-id
+  http://localhost:8080/dialog/2/list | grep -i x-request-id
 docker compose logs --no-log-prefix app chat | grep demo-12345
 ```
 
@@ -542,6 +553,148 @@ Prometheus подхватывает реплики через DNS-дискаве
 
 Методика, таблицы замеров, распределение по шардам и оговорки — в
 [отчёте](docs/reports/report_services.md).
+
+## ДЗ «Отказоустойчивость приложений» (HAProxy + Nginx)
+
+У координатора Citus появились два потоковых стендбая `coordinator-replica-1/2`,
+перед ними стоит HAProxy, а монолит `app` масштабируется и работает за Nginx.
+Под нагрузкой убиваются реплика координатора и один инстанс приложения: клиент
+с повторами продолжает получать ответы, HAProxy и Nginx логируют переключения,
+репликация догоняет записанное. Конфиги, логи и цифры — в
+[отчёте](docs/reports/report_fault_tolerance.md).
+
+### Сервисы
+
+| Сервис | Адрес | Роль |
+| --- | --- | --- |
+| nginx | http://localhost:8080 | единая точка входа в API: round-robin по инстансам `app`, retry, `X-Upstream` |
+| app | `app:8000` внутри сети, портов наружу нет | монолит; при `--scale app=N` доступен только через nginx |
+| haproxy | stats http://localhost:8404/stats; внутри сети `haproxy:5432` (rw) и `haproxy:5433` (ro) | единая точка входа в БД: запись в координатор, чтение с реплик |
+| coordinator-replica-1/2 | внутри сети `coordinator-replica-1/2:5432` | потоковые стендбаи координатора, только чтение |
+| coordinator | localhost:5432 | мастер Citus; в него пишет HAProxy `:5432` |
+
+### Запуск
+
+На свежем volume, по ожиданию, достаточно одной команды (clean-volume setup
+отдельно не проверялся — проверен только существующий volume):
+
+```bash
+docker compose up -d --build --remove-orphans
+```
+
+Если volume координатора уже существовал до этого ДЗ, init-скрипты на нём не
+выполняются: роль `replicator` и правило `pg_hba` нужно добавить разово, двумя
+командами **до** полного запуска стека (иначе реплики не смогут сделать
+`pg_basebackup`). На свежем volume это должен делать
+`scripts/coordinator_replication.sql` автоматически (ожидание: clean-volume
+setup не проверялся), и тогда порядок не важен.
+
+```bash
+# существующий volume: разовый setup репликации (выполняется один раз)
+docker compose up -d coordinator
+docker compose exec -T coordinator psql -U postgres -d social_network \
+  -c "CREATE ROLE replicator WITH LOGIN REPLICATION PASSWORD 'replicator';"
+docker compose exec -T coordinator sh -c \
+  'echo "host replication replicator 0.0.0.0/0 trust" >> /var/lib/postgresql/data/pg_hba.conf && psql -U postgres -d social_network -c "SELECT pg_reload_conf();"'
+
+# после setup (или сразу на свежем volume); --remove-orphans — при
+# обновлении существующего стенда, чтобы убрать контейнеры прошлой версии
+docker compose up -d --build --remove-orphans
+```
+
+Три инстанса приложения:
+
+```bash
+docker compose up -d --scale app=3 app
+```
+
+`app` не публикует порты, поэтому масштабирование не конфликтует за `8000`;
+Nginx видит новые инстансы через `resolver 127.0.0.11` и `server app:8000 resolve`
+— рестарт Nginx не нужен.
+
+Бюджет соединений с БД: у `app` выставлен `DB_POOL_MAX=8` на пул (мастер и
+реплики — два пула). Три инстанса дают 2 × 8 × 3 = 48 соединений, вместе с
+chat/worker — около 88 при `max_connections=100`. Без лимита дефолт 20 на пул
+даёт 120 только от `app` и переполняет PostgreSQL.
+
+### Проверки
+
+```bash
+# обе реплики в streaming/async
+docker compose exec -T coordinator psql -U postgres -d social_network \
+  -c "SELECT application_name, state, sync_state FROM pg_stat_replication;"
+
+# реплика в recovery и читает локальную таблицу users
+docker compose exec -T coordinator-replica-1 psql -U postgres -d social_network \
+  -c "SELECT pg_is_in_recovery(), (SELECT count(*) FROM users) AS users;"
+
+# HAProxy: pg_master/coordinator и обе реплики UP, coordinator в pg_replicas — backup
+curl -s http://localhost:8404/stats
+
+# Nginx: заголовок X-Upstream показывает фактический инстанс; при scale — три адреса
+for i in $(seq 1 6); do
+  curl -sD - -o /dev/null http://localhost:8080/docs | grep -i '^x-upstream'
+done
+```
+
+`docker compose exec app ...` при `--scale app=3` требует выбрать контейнер:
+Compose отвечает ошибкой, если у сервиса несколько реплик. Используйте
+`--index`:
+
+```bash
+# один инстанс (штатный режим)
+docker compose exec -T app python -m pytest tests/ -v
+
+# три инстанса: выбрать первый
+docker compose exec -T --index 1 app python -m pytest tests/ -v
+```
+
+### Эксперимент
+
+Нагрузка идёт через Nginx; за 90 секунд 8 потоков шлют смесь `GET /user/get`,
+`GET /user/search`, `POST /perf/write` и каждый ~50-й запрос — `POST /login`
+одной из подготовленных учёток (form-data). Клиент повторяет GET, `/login` и
+диагностическую запись `/perf/write` до `--retries` раз; при подготовке учёток
+повторяется и `POST /user/register`, а ответ 400 «already registered»
+считается успехом — запись уже прошла.
+`errors_raw` — сбои до повторов, `errors` — после (exit code 0 только при
+`errors == 0`). Повтор `/perf/write` — at-least-once, дубли строк `write_test`
+допустимы.
+
+```bash
+# терминал 1: нагрузка (one-off контейнер, портов не публикует)
+docker compose run -d --rm --name ft-load -e PYTHONUNBUFFERED=1 app \
+  python scripts/ft_load.py --base-url http://nginx --seconds 90 \
+  --threads 8 --retries 5 --out scripts/data/ft_run.csv
+docker logs -f ft-load
+
+# терминал 2: аварии по таймлайну T+15 / T+30 / T+45 / T+60
+docker kill -s KILL social_coord_replica1   # T+15: реплика
+docker compose start coordinator-replica-1  # T+30: вернуть реплику
+docker kill -s KILL social-app-2            # T+45: инстанс app
+docker compose up -d --scale app=3 app      # T+60: вернуть третий инстанс
+```
+
+`docker kill -s KILL` — это тот же SIGKILL, но доставленный Docker снаружи:
+`kill -9 1` изнутри контейнера не работает, потому что SIGKILL для PID 1 в его
+PID-namespace игнорируется.
+
+Логи переключений и итоги:
+
+```bash
+# HAProxy пишет событие дважды: raw-строкой и через WARNING (syslog)
+docker compose logs haproxy | grep -E 'is (DOWN|UP)'
+# только композитные строки (внутренние ретраи Nginx), не все запросы
+docker compose logs nginx | grep -E 'ust=[0-9]+, '
+docker compose exec -T coordinator psql -U postgres -d social_network \
+  -c "SELECT count(*), max(id) FROM write_test;"
+```
+
+Вернуть штатный масштаб: `docker compose up -d --scale app=1 app`.
+
+Лабораторные упрощения: HAProxy 2.9 уже EOL (в проде — LTS-ветка), stats
+`:8404` открыт без авторизации, а `X-Upstream` раскрывает внутренние адреса
+инстансов. В проде stats закрывают auth/сетью, заголовок убирают.
 
 ## Тестирование через Postman
 
