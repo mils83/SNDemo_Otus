@@ -14,17 +14,9 @@
 | `tarantool/init.lua` | UDF `dialog_send`/`dialog_list` дополнены `created_at` и `id` (аддитивно) |
 | `scripts/verify_chat.py` | сквозные сценарии: v1, пагинация, совместимость, request id, шардирование, 503 |
 
-```text
-старый клиент ──► app :8000 (монолит: users/friends/posts/feed)
-                     │  /dialog/* — фасад: JWT, X-Request-Id, 404 до прокси
-                     ▼
-новый клиент ───► chat :8100 (REST v1, JWT проверяется сам)
-   (напрямую)        │  md5(dialog_id) % 2
-                     ├──► tarantool-1 :3301
-                     └──► tarantool-2 :3301
-                     │
-                     └──► coordinator :5432 (только users: 404 и fallback sub)
-```
+[![Схема сервисов диалогов: старый клиент через монолит-фасад, новый — напрямую в v1 chat, шарды Tarantool и Citus coordinator](img/services-architecture.png)](img/services-architecture.html)
+
+*Схема 1. Маршруты диалогов после разделения: старый контракт идёт через фасад монолита, новый клиент — напрямую в v1.*
 
 Чем это отличается от монолита:
 
