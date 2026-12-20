@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Топология отказоустойчивого стенда</title>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=Roboto:wght@400;500;600&family=Roboto+Mono:wght@400;500;600&family=Noto+Serif:ital@0;1&display=swap" rel="stylesheet">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    :root {
+      --color-paper:   #ffffff;
+      --color-ink:     #2d3142;
+      --color-muted:   #4f5d75;
+      --color-soft:    #5a6580;
+      --color-accent:  #bf4520;
+      --color-link:    #2e5aa8;
+      --font-sans:     'Roboto', system-ui, sans-serif;
+      --font-serif:    'Instrument Serif', 'Noto Serif', serif;
+      --font-mono:     'Roboto Mono', ui-monospace, monospace;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background: var(--color-paper);
+      color: var(--color-ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 3rem 2rem;
+    }
+
+    .frame { max-width: 1200px; width: 100%; }
+
+    .diagram-container { width: 100%; overflow-x: auto; }
+
+    .eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.66rem;
+      font-weight: 500;
+      letter-spacing: 0.18em;
+      text-transform: uppercase;
+      color: var(--color-muted);
+      margin-bottom: 0.5rem;
+    }
+
+    h1 {
+      font-family: var(--font-serif);
+      font-size: clamp(1.5rem, 2.4vw + 0.75rem, 2rem);
+      font-weight: 400;
+      letter-spacing: -0.02em;
+      line-height: 1.15;
+      color: var(--color-ink);
+      margin-bottom: 1.5rem;
+    }
+
+    svg { width: 100%; min-width: 1000px; display: block; }
+
+    @media print {
+      .diagram-container { overflow-x: visible; }
+      svg { min-width: 0; }
+    }
+  </style>
+</head>
+<body>
+  <div class="frame">
+    <p class="eyebrow">АРХИТЕКТУРА · ОТКАЗОУСТОЙЧИВОСТЬ</p>
+    <h1>Топология отказоустойчивого стенда</h1>
+
+    <div class="diagram-container">
+      <svg viewBox="0 0 1000 620" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="fault-tolerance-topology-title fault-tolerance-topology-desc">
+        <title id="fault-tolerance-topology-title">Топология отказоустойчивого стенда</title>
+        <desc id="fault-tolerance-topology-desc">Клиент через nginx попадает в три инстанса app, которые работают с HAProxy: запись идёт в coordinator, чтение — в две потоковые реплики, backup-чтение — в coordinator.</desc>
+        <defs>
+          <marker id="arrow" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#4f5d75"/></marker>
+          <marker id="arrow-accent" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#bf4520"/></marker>
+          <marker id="arrow-link" markerWidth="8" markerHeight="6" refX="8" refY="3" orient="auto"><polygon points="0 0, 8 3, 0 6" fill="#2e5aa8"/></marker>
+        </defs>
+
+        <rect width="100%" height="100%" fill="#ffffff"/>
+
+        <!-- Arrows first (behind boxes) -->
+        <!-- client -> nginx -->
+        <line x1="160" y1="304" x2="192" y2="304" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+
+        <!-- nginx -> app -->
+        <line x1="344" y1="304" x2="376" y2="304" stroke="#2e5aa8" stroke-width="1.2" marker-end="url(#arrow-link)"/>
+
+        <!-- app -> haproxy -->
+        <line x1="560" y1="304" x2="600" y2="304" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- haproxy :5432 -> coordinator (write) -->
+        <line x1="752" y1="304" x2="792" y2="304" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- haproxy :5433 -> replica1 (read) -->
+        <path d="M752,208 H768 Q776,208 776,200 V160 Q776,152 784,152 H792"
+              fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- haproxy :5433 -> replica2 (read) -->
+        <path d="M752,376 H768 Q776,376 776,384 V448 Q776,456 784,456 H792"
+              fill="none" stroke="#4f5d75" stroke-width="1.2" marker-end="url(#arrow)"/>
+
+        <!-- haproxy :5433 -> coordinator (backup read, not exercised) -->
+        <line x1="752" y1="336" x2="792" y2="336" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+        <!-- coordinator -> replica1 (streaming WAL) -->
+        <line x1="848" y1="248" x2="848" y2="200" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+        <!-- coordinator -> replica2 (streaming WAL) -->
+        <line x1="848" y1="360" x2="848" y2="408" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+
+        <!-- Column label: Citus standbys -->
+        <text x="880" y="84" fill="#5a6580" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.14em">CITUS · КООРДИНАТОР + РЕПЛИКИ</text>
+
+        <!-- Node: client -->
+        <rect x="24" y="260" width="136" height="88" rx="6" fill="#ffffff"/>
+        <rect x="24" y="260" width="136" height="88" rx="6" fill="rgba(45,49,66,0.03)" stroke="rgba(45,49,66,0.30)" stroke-width="1"/>
+        <rect x="32" y="264" width="28" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.22)" stroke-width="0.8"/>
+        <text x="46" y="273" fill="#5a6580" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">LOAD</text>
+        <text x="92" y="304" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">клиент нагрузки</text>
+        <text x="92" y="322" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">ft_load · 8 потоков</text>
+        <text x="92" y="338" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">HTTP :8080</text>
+
+        <!-- Node: nginx -->
+        <rect x="192" y="260" width="152" height="88" rx="6" fill="#ffffff"/>
+        <rect x="192" y="260" width="152" height="88" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="200" y="264" width="32" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="216" y="273" fill="#2d3142" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">NGINX</text>
+        <text x="268" y="304" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">nginx :8080</text>
+        <text x="268" y="322" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">round-robin · X-Upstream</text>
+        <text x="268" y="338" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">resolver · 5s</text>
+
+        <!-- Node: app x3 -->
+        <rect x="376" y="228" width="184" height="152" rx="6" fill="#ffffff"/>
+        <rect x="376" y="228" width="184" height="152" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="384" y="232" width="24" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="396" y="241" fill="#2d3142" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">APP</text>
+        <text x="468" y="272" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">app ×3</text>
+        <text x="468" y="294" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">app-1 · app-2 · app-3</text>
+        <text x="468" y="312" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">FastAPI :8000</text>
+        <text x="468" y="330" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">--scale app=3</text>
+        <text x="468" y="348" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">портов наружу нет</text>
+
+        <!-- Node: haproxy -->
+        <rect x="600" y="184" width="152" height="216" rx="6" fill="#ffffff"/>
+        <rect x="600" y="184" width="152" height="216" rx="6" fill="#ffffff" stroke="#2d3142" stroke-width="1"/>
+        <rect x="608" y="188" width="40" height="12" rx="2" fill="transparent" stroke="rgba(45,49,66,0.40)" stroke-width="0.8"/>
+        <text x="628" y="197" fill="#2d3142" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">HAPROXY</text>
+        <text x="676" y="244" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">HAProxy</text>
+        <text x="676" y="264" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">единый вход в БД</text>
+        <line x1="608" y1="280" x2="744" y2="280" stroke="rgba(45,49,66,0.12)" stroke-width="0.8"/>
+        <text x="676" y="304" fill="#2d3142" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">:5432 · pg_rw · запись</text>
+        <text x="676" y="332" fill="#2d3142" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">:5433 · pg_ro · чтение</text>
+        <text x="676" y="360" fill="#5a6580" font-size="8.5" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">replicas: 500ms · fall 2</text>
+
+        <!-- Node: coordinator -->
+        <rect x="792" y="248" width="176" height="112" rx="6" fill="#ffffff"/>
+        <rect x="792" y="248" width="176" height="112" rx="6" fill="rgba(45,49,66,0.045)" stroke="#4f5d75" stroke-width="1"/>
+        <rect x="800" y="252" width="32" height="12" rx="2" fill="transparent" stroke="rgba(79,93,117,0.50)" stroke-width="0.8"/>
+        <text x="816" y="261" fill="#4f5d75" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">CITUS</text>
+        <text x="880" y="296" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">coordinator :5432</text>
+        <text x="880" y="316" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">pg_master · rw</text>
+        <text x="880" y="332" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">users · write_test</text>
+        <text x="880" y="348" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">backup для :5433</text>
+
+        <!-- Node: coordinator-replica-1 (focal) -->
+        <rect x="792" y="104" width="176" height="96" rx="6" fill="#ffffff"/>
+        <rect x="792" y="104" width="176" height="96" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+        <rect x="800" y="108" width="40" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
+        <text x="820" y="117" fill="#bf4520" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">REPLICA</text>
+        <text x="880" y="150" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">coordinator-replica-1</text>
+        <text x="880" y="170" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">ro · streaming</text>
+        <text x="880" y="186" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">coord_replica_a</text>
+
+        <!-- Node: coordinator-replica-2 (focal) -->
+        <rect x="792" y="408" width="176" height="96" rx="6" fill="#ffffff"/>
+        <rect x="792" y="408" width="176" height="96" rx="6" fill="rgba(191,69,32,0.08)" stroke="#bf4520" stroke-width="1"/>
+        <rect x="800" y="412" width="40" height="12" rx="2" fill="transparent" stroke="rgba(191,69,32,0.50)" stroke-width="0.8"/>
+        <text x="820" y="421" fill="#bf4520" font-size="7" font-family="'Roboto Mono', monospace"
+              text-anchor="middle" letter-spacing="0.08em">REPLICA</text>
+        <text x="880" y="454" fill="#2d3142" font-size="12" font-weight="600" font-family="'Roboto', sans-serif"
+              text-anchor="middle">coordinator-replica-2</text>
+        <text x="880" y="474" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">ro · streaming</text>
+        <text x="880" y="490" fill="#4f5d75" font-size="9" font-family="'Roboto Mono', monospace"
+              text-anchor="middle">coord_replica_b</text>
+
+        <!-- Legend -->
+        <line x1="40" y1="544" x2="960" y2="544" stroke="rgba(45,49,66,0.10)" stroke-width="0.8"/>
+        <text x="40" y="562" fill="#4f5d75" font-size="8" font-family="'Roboto Mono', monospace"
+              letter-spacing="0.18em">ЛЕГЕНДА</text>
+
+        <line x1="40" y1="582" x2="64" y2="582" stroke="#2e5aa8" stroke-width="1.2"/>
+        <text x="72" y="586" fill="#4f5d75" font-size="8.5" font-family="'Roboto', sans-serif">HTTP-трафик</text>
+
+        <line x1="208" y1="582" x2="232" y2="582" stroke="#4f5d75" stroke-width="1.2"/>
+        <text x="240" y="586" fill="#4f5d75" font-size="8.5" font-family="'Roboto', sans-serif">SQL / TCP</text>
+
+        <line x1="372" y1="582" x2="396" y2="582" stroke="#4f5d75" stroke-width="1" stroke-dasharray="4,3"/>
+        <text x="404" y="586" fill="#4f5d75" font-size="8.5" font-family="'Roboto', sans-serif">потоковая репликация / backup</text>
+
+        <text x="40" y="608" fill="#5a6580" font-size="9" font-family="'Roboto Mono', monospace">chat · worker · ws → coordinator :5432 напрямую · вне рамок ДЗ</text>
+      </svg>
+    </div>
+  </div>
+</body>
+</html>
