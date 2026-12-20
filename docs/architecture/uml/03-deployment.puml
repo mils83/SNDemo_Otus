@@ -1,0 +1,48 @@
+@startuml
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "Arial"
+skinparam shadowing false
+skinparam linetype ortho
+skinparam nodeBackgroundColor #FFFFFF
+skinparam nodeBorderColor #2D3142
+skinparam artifactBackgroundColor #FFFFFF
+skinparam artifactBorderColor #4F5D75
+skinparam queueBackgroundColor #FFFFFF
+skinparam queueBorderColor #4F5D75
+skinparam noteBackgroundColor #FFFFFF
+skinparam noteBorderColor #4F5D75
+skinparam ArrowColor #4F5D75
+skinparam nodesep 18
+skinparam ranksep 26
+
+node "Docker host" {
+  node "nginx" {
+    artifact ":8080 → app\n:8081 → counter" as Nginx
+  }
+  node "app (legacy)" {
+    artifact "FastAPI :8000\nбез host-порта" as App
+  }
+  node "chat (v1)" {
+    artifact "FastAPI :8000 → :8100" as Chat
+  }
+  node "counter + relay" {
+    artifact "counter :8000 internal\nrelay metrics :9101" as Counter
+  }
+  node "worker / ws" {
+    artifact "feed worker\nws :8001-8003" as Worker
+  }
+  node "data services" {
+    artifact "Citus coordinator/workers\n+ replicas + HAProxy :8404\nTarantool :3301/:3302\nRedis :6379\ncounter-db / counter-redis" as Data
+  }
+  queue "RabbitMQ" {
+    artifact ":5672\nUI :15672" as MQ
+  }
+}
+
+note bottom of "Docker host"
+  Volumes: citus_*, coordinator_replica*_data,
+  tarantool_data_1/2, counter_db_data, rabbitmq_data.
+  Профиль monitoring: Prometheus :9090, Grafana :3000.
+  Точные порты и контейнеры — в таблице ниже.
+end note
+@enduml

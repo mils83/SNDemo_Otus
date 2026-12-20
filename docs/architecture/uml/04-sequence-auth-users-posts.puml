@@ -1,0 +1,51 @@
+@startuml
+autonumber
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "Arial"
+skinparam shadowing false
+skinparam sequenceArrowColor #4F5D75
+skinparam sequenceLifeLineBorderColor #4F5D75
+skinparam sequenceParticipantBackgroundColor #FFFFFF
+skinparam sequenceParticipantBorderColor #2D3142
+skinparam databaseBackgroundColor #FFFFFF
+skinparam databaseBorderColor #4F5D75
+skinparam noteBackgroundColor #FFFFFF
+skinparam noteBorderColor #4F5D75
+skinparam ArrowColor #4F5D75
+
+actor "Пользователь" as U
+participant "app (legacy)" as App
+database "Citus" as Citus
+database "Redis\nfeed cache" as Redis
+
+U -> App : POST /user/register\n{username, password}
+App -> Citus : INSERT users
+Citus --> App : id
+App --> U : 201
+
+U -> App : POST /login\n{username, password}
+App -> Citus : SELECT users
+Citus --> App : user
+App --> U : JWT (sub, uid)
+
+U -> App : GET /user/{id}\nGET /friend/*\nAuthorization: Bearer JWT
+App -> Citus : SQL users / friends
+Citus --> App : data
+App --> U : 200
+
+U -> App : POST /post/create\nAuthorization: Bearer JWT
+App -> Citus : INSERT post
+Citus --> App : id, seq
+App --> U : PostId
+
+U -> App : GET /post/feed\nAuthorization: Bearer JWT
+App -> Redis : ZSET / feed cache
+Redis --> App : posts
+App --> U : feed
+
+note over App, Citus
+  JWT выдаёт монолит; chat проверяет
+  тот же токен общим секретом;
+  counter использует service token.
+end note
+@enduml

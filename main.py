@@ -15,10 +15,12 @@ from request_id import RequestIdMiddleware
 import feed_cache
 import mq
 import chat_client
+import counter_client
 
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Social Network Skeleton")
 app.add_middleware(RequestIdMiddleware)
@@ -37,6 +39,12 @@ DIALOG_PROXY_REQUESTS = Counter(
     ["op", "status"])
 DIALOG_PROXY_SECONDS = Histogram(
     "dialog_proxy_seconds", "Время прокси-запросов фасада диалогов", ["op"])
+
+# Best-effort счётчик постов: ошибка counter не ломает create/delete и не
+# откатывает пост, но видна в метрике (расхождение чинит reconcile).
+COUNTER_SYNC_FAILED = Counter(
+    "counter_sync_failed_total",
+    "Неудачные best-effort обновления счётчиков из API")
 
 # Pydantic модели для валидации
 class UserCreate(BaseModel):
@@ -363,6 +371,28 @@ def publish_or_fanout(cursor, post: dict, seq: int) -> None:
     feed_cache.fanout_post(post["id"], seq, friend_ids)
 
 
+def _bump_posts_counter(user_id: int, delta: int, idempotency_key: str) -> bool:
+    """Best-effort обновление posts:{user_id}; не бросает и не откатывает пост.
+
+    Идемпотентный ключ post:{post_id}:create|delete защищает от двойного
+    учёта при повторе. Источник истины — таблица posts: сбой counter только
+    логируется и инкрементит counter_sync_failed_total, расхождение чинит
+    scripts/reconcile_counters.py --namespace posts.
+    """
+    try:
+        counter_client.apply(
+            [{"namespace": "posts", "key": str(user_id), "delta": delta}],
+            idempotency_key,
+        )
+    except Exception as exc:
+        COUNTER_SYNC_FAILED.inc()
+        logger.warning(
+            "counter: не удалось обновить posts:%s (delta=%+d, key=%s): %s",
+            user_id, delta, idempotency_key, exc)
+        return False
+    return True
+
+
 @app.post("/post/create")
 def create_post(body: PostCreate, current_user_id: int = Depends(get_current_user_id)):
     post_id = str(uuid4())
@@ -384,6 +414,8 @@ def create_post(body: PostCreate, current_user_id: int = Depends(get_current_use
     finally:
         cursor.close()
         put_db_connection(conn)
+    # Best-effort после коммита: пост уже создан, сбой counter не меняет ответ.
+    _bump_posts_counter(current_user_id, 1, f"post:{post_id}:create")
     # По спеке Otus ответ — PostId, т.е. JSON-строка с идентификатором.
     return post_id
 
@@ -434,6 +466,8 @@ def delete_post(post_id: str, current_user_id: int = Depends(get_current_user_id
     finally:
         cursor.close()
         put_db_connection(conn)
+    # Best-effort после коммита: удаление уже состоялось, counter — производное.
+    _bump_posts_counter(author, -1, f"post:{post_id}:delete")
     return {"message": "Успешно удален пост"}
 
 

@@ -1,0 +1,47 @@
+@startuml
+autonumber
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "Arial"
+skinparam shadowing false
+skinparam sequenceArrowColor #4F5D75
+skinparam sequenceLifeLineBorderColor #4F5D75
+skinparam sequenceParticipantBackgroundColor #FFFFFF
+skinparam sequenceParticipantBorderColor #2D3142
+skinparam databaseBackgroundColor #FFFFFF
+skinparam databaseBorderColor #4F5D75
+skinparam noteBackgroundColor #FFFFFF
+skinparam noteBorderColor #4F5D75
+skinparam ArrowColor #4F5D75
+
+actor "Пользователь" as U
+participant "app (legacy)" as App
+participant "chat (v1)" as Chat
+database "Citus" as Citus
+database "Tarantool-1/2" as TT
+
+U -> App : POST /dialog/{id}/send\nAuthorization: Bearer JWT
+App -> Chat : POST /v1/dialogs/{id}/messages\nAuthorization: Bearer JWT
+Chat -> Citus : SELECT users (404)
+Citus --> Chat : user exists
+Chat -> TT : dialog_send
+TT --> Chat : id, created_at
+Chat --> App : 201
+App --> U : 200 {"message": "Сообщение отправлено"}
+
+U -> App : GET /dialog/{id}/list\nAuthorization: Bearer JWT
+App -> Chat : GET /v1/dialogs/{id}/messages\n(страницы по 200)
+Chat -> TT : dialog_list
+TT --> Chat : messages
+Chat --> App : page
+App --> U : старый формат {"from","to","text"}
+
+note over App, Chat
+  /dialog/* — тонкий фасад;
+  данные те же, что в v1.
+end note
+
+note over TT
+  dialog_send пишет message
+  и counter_outbox одной транзакцией.
+end note
+@enduml

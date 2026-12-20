@@ -1,0 +1,55 @@
+@startuml
+left to right direction
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "Arial"
+skinparam shadowing false
+skinparam packageStyle rectangle
+skinparam usecaseBackgroundColor #FFFFFF
+skinparam usecaseBorderColor #2D3142
+skinparam actorBackgroundColor #FFFFFF
+skinparam ArrowColor #4F5D75
+skinparam noteBackgroundColor #FFFFFF
+skinparam noteBorderColor #4F5D75
+
+actor "Пользователь" as User
+actor "Сервис-производитель\n(app / chat)" as Producer
+actor "Ops / скрипты" as Ops
+
+rectangle "Текущий стек social (как реализовано)" {
+  usecase "Регистрация\n/user/register" as UC_Register
+  usecase "Вход и JWT\n/login" as UC_Login
+  usecase "Профиль и друзья\n/user/*, /friend/*" as UC_Profile
+  usecase "Посты и лента\n/post/*, /feed" as UC_Posts
+  usecase "Legacy-диалоги\n/dialog/*" as UC_Legacy
+  usecase "V1-диалоги\n/v1/dialogs/*" as UC_V1
+  usecase "Непрочитанные\n/v1/users/me/unread" as UC_Unread
+  usecase "WS-подписка\n/post/feed/posted" as UC_WS
+  usecase "Счётчики\n/v1/counters/*" as UC_Counter
+  usecase "Сверка счётчиков\nreconcile_counters.py" as UC_Reconcile
+}
+
+User --> UC_Register
+User --> UC_Login
+User --> UC_Profile
+User --> UC_Posts
+User --> UC_Legacy
+User --> UC_V1
+User --> UC_Unread
+User --> UC_WS
+
+UC_Profile ..> UC_Login : <<include>> JWT
+UC_Posts ..> UC_Login : <<include>> JWT
+UC_Legacy ..> UC_Login : <<include>> JWT
+UC_V1 ..> UC_Login : <<include>> JWT
+UC_Unread ..> UC_Login : <<include>> JWT
+UC_WS ..> UC_Login : <<include>> JWT
+
+UC_Legacy ..> UC_V1 : <<include>> фасад
+UC_V1 ..> UC_Counter : <<include>> outbox
+UC_Unread ..> UC_Counter : <<include>> read
+Producer --> UC_Counter
+Ops --> UC_Reconcile
+
+note bottom of UC_Counter : service token, не JWT
+note bottom of UC_Legacy : /dialog/* — фасад в chat v1
+@enduml

@@ -1,0 +1,61 @@
+@startuml
+autonumber
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "Arial"
+skinparam shadowing false
+skinparam sequenceArrowColor #4F5D75
+skinparam sequenceLifeLineBorderColor #4F5D75
+skinparam sequenceParticipantBackgroundColor #FFFFFF
+skinparam sequenceParticipantBorderColor #2D3142
+skinparam databaseBackgroundColor #FFFFFF
+skinparam databaseBorderColor #4F5D75
+skinparam noteBackgroundColor #FFFFFF
+skinparam noteBorderColor #4F5D75
+skinparam ArrowColor #4F5D75
+
+actor "Пользователь" as U
+participant "chat (v1)" as Chat
+database "Tarantool-1/2" as TT
+participant "counter-relay" as Relay
+participant "counter" as Counter
+
+U -> Chat : POST /v1/dialogs/{id}/messages\nAuthorization: Bearer JWT
+Chat -> TT : dialog_send\n(message + counter_outbox)
+TT --> Chat : id, created_at
+Chat --> U : 201
+
+TT ->> Relay : counter_outbox pending\n(async)
+Relay -> Counter : POST /v1/counters/apply\nidempotency_key = event_key
+Counter --> Relay : results
+Relay -> TT : outbox status = sent
+
+U -> Chat : GET /v1/dialogs/{id}/unread\nAuthorization: Bearer JWT
+Chat -> Counter : GET unread:{uid}:{dialog}\nservice token
+Counter --> Chat : value
+Chat --> U : {"unread": N, "source": "counter"}
+
+U -> Chat : POST /v1/dialogs/{id}/read\nAuthorization: Bearer JWT
+Chat -> TT : dialog_mark_read
+TT --> Chat : marked
+Chat --> U : 200
+
+TT ->> Relay : counter_outbox -k\n(async)
+Relay -> Counter : POST /v1/counters/apply\nidempotency_key = event_key
+
+note over U, Chat
+  JWT получен в /login (sequence 4);
+  chat проверяет подпись общим секретом.
+end note
+
+note over Chat
+  Получатель проверяется
+  в Citus users (текущая связка).
+end note
+
+note over Counter
+  GET: counter-redis, при промахе/сбое —
+  counter-db, затем заполнение кэша.
+  Запись: сначала counter-db, после
+  коммита — counter-redis. Ответ идемпотентен.
+end note
+@enduml

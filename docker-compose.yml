@@ -1,6 +1,6 @@
 # Единый стек: Citus-координатор и воркеры (распределённая messages),
-# Redis, RabbitMQ, API, воркер ленты, WebSocket, чат-сервис и два узла
-# Tarantool, мониторинг.
+# Redis, RabbitMQ, API, воркер ленты, WebSocket, чат-сервис, два узла
+# Tarantool, сервис счётчиков со своей БД/кэшем, мониторинг.
 # Канонический запуск: docker compose --profile monitoring up -d --build.
 # Профили: scale — третий воркер для решардинга; monitoring — экспортеры,
 #          Prometheus и Grafana.
@@ -218,6 +218,11 @@ services:
       TARANTOOL_NODES: tarantool-1:3301,tarantool-2:3301
       # Общий с монолитом секрет: токены выписывает app, проверяет chat.
       JWT_SECRET: ${JWT_SECRET:-super-secret-key-change-in-production}
+      # Сервис счётчиков: недоступность counter не блокирует приём сообщений
+      # (outbox/fallback), поэтому counter нет в depends_on.
+      COUNTER_URL: http://counter:8000
+      COUNTER_API_TOKEN: ${COUNTER_API_TOKEN:-counter-internal-token}
+      COUNTER_TIMEOUT: 1
     ports:
       - "8100-8102:8000"
     volumes:
@@ -236,6 +241,103 @@ services:
         condition: service_healthy
       tarantool-2:
         condition: service_healthy
+
+  # --- Сервис счётчиков (ДЗ «Сервис счётчиков») ---------------------------
+  # Отдельные БД и кэш: схема/ключи не пересекаются с социальной сетью,
+  # отказ counter-домена не роняет социальную часть и наоборот.
+  counter-db:
+    image: postgres:17-alpine
+    container_name: social_counter_db
+    environment:
+      POSTGRES_USER: counter
+      POSTGRES_PASSWORD: counter
+      POSTGRES_DB: counters
+    volumes:
+      # Идемпотентная схема: counters + журнал команд.
+      - ./counter/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - counter_db_data:/var/lib/postgresql/data
+    healthcheck:
+      # -h обязателен: временный initdb-сервер слушает только unix-сокет.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U counter -d counters"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  counter-redis:
+    image: redis:7-alpine
+    container_name: social_counter_redis
+    # Кэш эфемерный: истина — counter-db, потеря кэша только греет его заново.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  counter:
+    build: .
+    # Без container_name: масштабируется (--scale counter=3), наружу — только
+    # через nginx :8081; внутри сети доступен как counter:8000.
+    command: ["uvicorn", "counter.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      COUNTER_DB_HOST: counter-db
+      COUNTER_DB_PORT: 5432
+      COUNTER_DB_NAME: counters
+      COUNTER_DB_USER: counter
+      COUNTER_DB_PASSWORD: counter
+      # Бюджет соединений под max_connections PostgreSQL.
+      COUNTER_DB_POOL_MAX: 8
+      # Блокирующий checkout: при Redis down все чтения идут в БД и пул
+      # может быть исчерпан — ждать свободное соединение до 5 с, не отдавая 503.
+      COUNTER_DB_CHECKOUT_TIMEOUT: "5"
+      COUNTER_REDIS_URL: redis://counter-redis:6379/0
+      COUNTER_CACHE_TTL: 300
+      # Лабораторный статический service token; в проде — секреты/mTLS.
+      COUNTER_API_TOKEN: ${COUNTER_API_TOKEN:-counter-internal-token}
+    volumes:
+      # tests — rw, чтобы pytest писал кэш; scripts — только чтение.
+      - ./tests:/app/tests
+      - ./scripts:/app/scripts:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      counter-db:
+        condition: service_healthy
+      # Кэш опционален: counter поднимается и при остановленном Redis,
+      # чтения пойдут в PostgreSQL через circuit breaker.
+      counter-redis:
+        condition: service_started
+
+  # Relay outbox → counter: отдельный процесс, один экземпляр. Падение узла
+  # Tarantool не останавливает цикл — он пропускает узел и идёт дальше;
+  # недоставленные строки остаются pending и переотправляются после рестарта.
+  counter-relay:
+    build: .
+    command: ["python", "-m", "chat.relay"]
+    environment:
+      TARANTOOL_NODES: tarantool-1:3301,tarantool-2:3301
+      TARANTOOL_USER: dialog
+      TARANTOOL_PASSWORD: dialog
+      COUNTER_URL: http://counter:8000
+      COUNTER_API_TOKEN: ${COUNTER_API_TOKEN:-counter-internal-token}
+      COUNTER_TIMEOUT: "2"
+      COUNTER_RELAY_MAX_ATTEMPTS: "20"
+    depends_on:
+      tarantool-1:
+        condition: service_healthy
+      tarantool-2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9101/metrics', timeout=3)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
 
   # Совместимость, НЕ база: psql-клиент к координатору для старых команд вида
   # `docker compose exec db psql ...` и `docker exec social_db psql ...`.
@@ -309,6 +411,10 @@ services:
       CHAT_URL: http://chat:8000
       # Общий с chat секрет: токены выписывает монолит, проверяют оба.
       JWT_SECRET: ${JWT_SECRET:-super-secret-key-change-in-production}
+      # Сервис счётчиков: best-effort вызовы, без жёсткой зависимости.
+      COUNTER_URL: http://counter:8000
+      COUNTER_API_TOKEN: ${COUNTER_API_TOKEN:-counter-internal-token}
+      COUNTER_TIMEOUT: 1
     volumes:
       # Скрипты и тесты ДЗ живут рядом с кодом и запускаются в контейнере:
       # docker compose exec app python scripts/<script>.py / pytest tests/
@@ -332,6 +438,7 @@ services:
     container_name: social_nginx
     ports:
       - "8080:80"
+      - "8081:8081"
     volumes:
       - ./fault-tolerance/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     depends_on:
@@ -459,5 +566,6 @@ volumes:
   tarantool_data_1:
   tarantool_data_2:
   rabbitmq_data:
+  counter_db_data:
   prometheus_data:
   grafana_data:
