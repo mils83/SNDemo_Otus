@@ -1,0 +1,51 @@
+@startuml
+left to right direction
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "Arial"
+skinparam shadowing false
+skinparam componentStyle rectangle
+skinparam linetype ortho
+skinparam componentBackgroundColor #FFFFFF
+skinparam componentBorderColor #2D3142
+skinparam queueBackgroundColor #FFFFFF
+skinparam queueBorderColor #4F5D75
+skinparam noteBackgroundColor #FFFFFF
+skinparam noteBorderColor #4F5D75
+skinparam ArrowColor #4F5D75
+skinparam ArrowFontSize 10
+skinparam nodesep 45
+skinparam ranksep 90
+
+package "Edge" {
+  [nginx\n:8080 / :8081] as Nginx
+}
+
+[app FastAPI\n/login, /user/*, /friend/*\n/post/*, /feed\n/dialog/* — фасад] as App
+[chat FastAPI\nv1 dialogs / unread] as Chat
+[counter FastAPI\n/v1/counters] as Counter
+[counter-relay\noutbox worker] as Relay
+[worker / ws\nfeed worker + WebSocket] as Worker
+queue "RabbitMQ" as MQ
+
+Nginx --> App : JWT
+Nginx --> Chat : JWT
+Nginx --> Counter : service token
+App --> Chat : facade
+App --> Counter : posts ±1
+App --> MQ : post.created
+Chat --> Counter : unread
+Relay --> Counter : apply
+Worker --> MQ : consume / subscribe
+
+note right of Chat
+  Legacy /dialog/* и v1 идут
+  в один chat.store и один
+  выбранный DIALOGS_BACKEND
+end note
+
+note bottom of Counter
+  Хранилища — в таблице ниже.
+  Потребители: chat (unread API),
+  show_counters.py, reconcile (fresh).
+end note
+@enduml
