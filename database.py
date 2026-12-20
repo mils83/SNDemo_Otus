@@ -1,6 +1,7 @@
 import psycopg2
 import psycopg2.extras
 import itertools
+import logging
 import threading
 import time
 from psycopg2.pool import ThreadedConnectionPool, PoolError
@@ -36,6 +37,8 @@ def _parse_replica_urls(raw: str) -> tuple:
 
 
 REPLICA_URLS = _parse_replica_urls(os.getenv("REPLICA_URLS", "localhost:5433,localhost:5434"))
+
+logger = logging.getLogger(__name__)
 
 _pool: ThreadedConnectionPool | None = None
 _pool_init_lock = threading.Lock() # защищает ленивую инициализацию мастер-пула
@@ -112,6 +115,9 @@ def _get_replica_pools() -> list:
 def get_db_connection(role: str = "master", timeout: float = 30.0):
     """Выдать соединение из пула, при исчерпании пула — дождаться освобождения.
 
+    Выданное соединение проверяется запросом SELECT 1: битое (узел БД упал)
+    выбрасывается из пула, и в пределах timeout запрашивается следующее.
+
     role="replica" — round-robin по репликам; если реплик нет/недоступны —
     fallback на мастер-пул (обратная совместимость: старые вызовы без роли
     продолжают получать мастер).
@@ -130,6 +136,7 @@ def get_db_connection(role: str = "master", timeout: float = 30.0):
 
     deadline = time.monotonic() + timeout
     while True:
+        conn = None
         try:
             if use_replica:
                 pool = pools[next(_replica_rr)]
@@ -137,11 +144,27 @@ def get_db_connection(role: str = "master", timeout: float = 30.0):
             else:
                 pool = _get_pool()
                 conn = pool.getconn()
+            # ДЗ «Отказоустойчивость»: после kill -9 узла psycopg2-пул может
+            # хранить уже мёртвое соединение и бесконечно выдавать его снова.
+            # SELECT 1 выявляет обрыв здесь, а не в обработчике запроса.
+            cur = conn.cursor()
+            try:
+                cur.execute("SELECT 1")
+            finally:
+                cur.close()
             # Помечаем соединение, чтобы put_db_connection вернул его в свой пул.
             conn._pool_role = "replica" if use_replica else "master"
             conn._owner_pool = pool
             _POOL_STATS["replicas" if use_replica else "master"] += 1
             return conn
+        except (psycopg2.OperationalError, psycopg2.InterfaceError):
+            # Битое соединение выбрасываем из пула, чтобы не выдать его снова.
+            if conn is not None:
+                pool.putconn(conn, close=True)
+                logger.warning("битое соединение %s выброшено", role)
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.02)
         except PoolError:
             if time.monotonic() > deadline:
                 raise
@@ -149,14 +172,28 @@ def get_db_connection(role: str = "master", timeout: float = 30.0):
 
 
 def put_db_connection(conn):
-    """Вернуть соединение в пул-владелец. ВСЕГДА вызывать вместо conn.close()."""
+    """Вернуть соединение в пул-владелец. ВСЕГДА вызывать вместо conn.close().
+
+    Закрытое соединение (closed == 1) в пул не возвращается, а выбрасывается:
+    иначе пул снова выдаст его как живое.
+    """
     # _owner_pool проставляется в get_db_connection для любой роли, поэтому
     # возвращаем в него напрямую. Возврат master-соединения не в свой пул
     # (например, во второй пул, созданный при гонке инициализации) давал
     # PoolError "trying to put unkeyed connection".
     owner = getattr(conn, "_owner_pool", None)
+    # Закрытое соединение (обрыв во время запроса) в пул не возвращаем:
+    # иначе пул снова выдаст его как живое.
+    closed = getattr(conn, "closed", 0) == 1
     if owner is not None:
-        owner.putconn(conn)
+        if closed:
+            owner.putconn(conn, close=True)
+        else:
+            owner.putconn(conn)
     else:
         # Старые/непомеченные соединения: владелец неизвестен, отдаём в мастер.
-        _get_pool().putconn(conn)
+        master = _get_pool()
+        if closed:
+            master.putconn(conn, close=True)
+        else:
+            master.putconn(conn)

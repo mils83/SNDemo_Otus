@@ -23,6 +23,8 @@ services:
     volumes:
       - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
       - ./scripts/dialog_schema.sql:/docker-entrypoint-initdb.d/02-dialog.sql:ro
+      # Роль replicator и правило pg_hba для физической репликации.
+      - ./scripts/coordinator_replication.sql:/docker-entrypoint-initdb.d/03-replication.sql:ro
       - citus_coordinator_data:/var/lib/postgresql/data
     healthcheck:
       # -h обязателен: без него pg_isready отвечает через unix-сокет
@@ -38,6 +40,76 @@ services:
         condition: service_healthy
       worker2:
         condition: service_healthy
+
+  # Потоковые стендбаи координатора: entrypoint заменён bootstrap-скриптом,
+  # который при пустом PGDATA ждёт координатора и делает pg_basebackup,
+  # иначе просто стартует (переживают рестарт контейнера).
+  coordinator-replica-1:
+    image: citusdata/citus:14.2.0-pg17
+    container_name: social_coord_replica1
+    entrypoint: ["bash", "/opt/bootstrap.sh"]
+    environment:
+      PGDATA: /var/lib/postgresql/data
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: social_network
+      POSTGRES_HOST_AUTH_METHOD: trust
+      MASTER_HOST: coordinator
+      APPLICATION_NAME: coord_replica_a
+    volumes:
+      - ./fault-tolerance/replica/bootstrap.sh:/opt/bootstrap.sh:ro
+      - coordinator_replica1_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d social_network"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      coordinator:
+        condition: service_healthy
+
+  coordinator-replica-2:
+    image: citusdata/citus:14.2.0-pg17
+    container_name: social_coord_replica2
+    entrypoint: ["bash", "/opt/bootstrap.sh"]
+    environment:
+      PGDATA: /var/lib/postgresql/data
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: social_network
+      POSTGRES_HOST_AUTH_METHOD: trust
+      MASTER_HOST: coordinator
+      APPLICATION_NAME: coord_replica_b
+    volumes:
+      - ./fault-tolerance/replica/bootstrap.sh:/opt/bootstrap.sh:ro
+      - coordinator_replica2_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d social_network"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    depends_on:
+      coordinator:
+        condition: service_healthy
+
+  # TCP-балансировщик перед координатором: 5432 — запись, 5433 — чтение
+  # с реплик (fallback на координатор), 8404 — stats-страница.
+  haproxy:
+    image: haproxy:2.9-alpine
+    container_name: social_haproxy
+    ports:
+      - "8404:8404"
+    volumes:
+      - ./fault-tolerance/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      coordinator:
+        condition: service_started
+      coordinator-replica-1:
+        condition: service_started
+      coordinator-replica-2:
+        condition: service_started
 
   worker1:
     image: citusdata/citus:14.2.0-pg17
@@ -216,23 +288,27 @@ services:
 
   app:
     build: .
-    container_name: social_app
+    # Без container_name: масштабируется (--scale app=N), наружу — только
+    # через nginx (:8080); внутри сети app доступен как app:8000.
     environment:
-      # Один пул к координатору Citus; читающих реплик в этом стенде нет.
-      DB_HOST: coordinator
+      # Запись — через HAProxy в координатор, чтение — через HAProxy
+      # на потоковые реплики (roundrobin, fallback на координатор).
+      DB_HOST: haproxy
       DB_PORT: 5432
       DB_NAME: social_network
       DB_USER: postgres
       DB_PASSWORD: postgres
-      REPLICA_URLS: ""
+      # Бюджет соединений: 2 пула (master+replica) × 8 × 3 инстанса app = 48,
+      # плюс chat/worker ≈ 88 < max_connections=100. Без лимита дефолт 20
+      # на пул даёт 120 только от app и переполняет PostgreSQL.
+      DB_POOL_MAX: 8
+      REPLICA_URLS: "haproxy:5433"
       REDIS_URL: redis://redis:6379/0
       RABBITMQ_URL: amqp://social:social@rabbitmq:5672/
       # Фасад /dialog/* проксирует в отдельный чат-сервис.
       CHAT_URL: http://chat:8000
       # Общий с chat секрет: токены выписывает монолит, проверяют оба.
       JWT_SECRET: ${JWT_SECRET:-super-secret-key-change-in-production}
-    ports:
-      - "8000:8000"
     volumes:
       # Скрипты и тесты ДЗ живут рядом с кодом и запускаются в контейнере:
       # docker compose exec app python scripts/<script>.py / pytest tests/
@@ -241,12 +317,26 @@ services:
     depends_on:
       coordinator:
         condition: service_healthy
+      haproxy:
+        condition: service_started
       chat:
         condition: service_healthy
       redis:
         condition: service_started
       rabbitmq:
         condition: service_healthy
+
+  # Точка входа в масштабируемый app: живые инстансы и переезд при ошибках.
+  nginx:
+    image: nginx:1.27.5-alpine
+    container_name: social_nginx
+    ports:
+      - "8080:80"
+    volumes:
+      - ./fault-tolerance/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      app:
+        condition: service_started
 
   worker:
     build: .
@@ -364,6 +454,8 @@ volumes:
   citus_worker1_data:
   citus_worker2_data:
   citus_worker3_data:
+  coordinator_replica1_data:
+  coordinator_replica2_data:
   tarantool_data_1:
   tarantool_data_2:
   rabbitmq_data:

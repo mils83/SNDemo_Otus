@@ -1,7 +1,6 @@
 # Социальная сеть: учебный проект (ДЗ)
 
-Приложение — монолит на FastAPI. Данные хранит PostgreSQL под управлением Citus
-(координатор и воркеры); приложение работает с ним через драйвер `psycopg2`, без ORM.
+Приложение — монолит на FastAPI. Данные хранит PostgreSQL под управлением Citus (координатор и воркеры); приложение работает с ним через драйвер `psycopg2`, без ORM.
 
 ## Требования
 
@@ -12,8 +11,7 @@
 
 ### Стек в Docker
 
-Команды выполняются из корня проекта. Основной стек — Citus (координатор и два
-воркера), Redis, RabbitMQ, API, чат-сервис, два узла Tarantool, воркер ленты и
+Команды выполняются из корня проекта. Основной стек — Citus (координатор и два воркера), Redis, RabbitMQ, API, чат-сервис, два узла Tarantool, воркер ленты и
 WebSocket-сервис. Prometheus и Grafana подключаются профилем `monitoring`:
 
 ```bash
@@ -26,7 +24,11 @@ docker compose --profile monitoring up -d --build
 
 | Сервис | Адрес (локально) | Назначение |
 | --- | --- | --- |
-| app (REST API) | http://localhost:8000 | FastAPI, Swagger UI `/docs`; пользователи, друзья, посты, лента |
+| app (REST API) | внутри сети `app:8000`; снаружи — через nginx `http://localhost:8080` | FastAPI, Swagger UI `/docs`; пользователи, друзья, посты, лента. Портов не публикует: при `--scale app=N` доступен только через nginx |
+| nginx | http://localhost:8080 | единая точка входа в app: балансировка инстансов, retry, заголовок `X-Upstream` |
+| haproxy | stats http://localhost:8404/stats; внутри сети `haproxy:5432` (rw) и `haproxy:5433` (ro) | единая точка входа в БД для app: запись в координатор, чтение с реплик |
+| coordinator-replica-1 | внутри сети `coordinator-replica-1:5432` | потоковый стендбай координатора (только чтение) |
+| coordinator-replica-2 | внутри сети `coordinator-replica-2:5432` | потоковый стендбай координатора (только чтение) |
 | chat (v1 API) | http://localhost:8100 | чат-сервис, Swagger UI `/docs`; при `--scale chat=N` — порты 8100-8102 |
 | coordinator | localhost:5432 | координатор Citus; `users/friends/posts`; `messages` — baseline для `DIALOGS_BACKEND=postgres` |
 | tarantool-1 | localhost:3301 | первый шард хранилища сообщений |
@@ -37,11 +39,13 @@ docker compose --profile monitoring up -d --build
 | prometheus | http://localhost:9090 | метрики Citus, RabbitMQ, API, чата, воркера и WS |
 | grafana | http://localhost:3000 (admin/admin) | дашборды «Citus cluster», «Online feed» и «Chat service» |
 
-Внутри compose-сети чат-сервис доступен как `http://chat:8000`, узлы Tarantool — как
-`tarantool-1:3301` и `tarantool-2:3301`.
+Внутри compose-сети чат-сервис доступен как `http://chat:8000`, узлы Tarantool — как `tarantool-1:3301` и `tarantool-2:3301`.
 
-`monitoring/prometheus.yml` смонтирован файлом. Если конфиг менялся, одного
-`docker compose up -d` недостаточно: контейнер сохраняет старый inode и продолжает
+Внешний вход в API — только `http://localhost:8080` (nginx); `app` портов не публикует. Внутри контейнера `app` приложение по-прежнему слушает
+`localhost:8000` (это сам app), поэтому `docker compose exec app ...`, тесты и скрипты, запускаемые внутри контейнера, используют 8000. Адрес
+`http://localhost:8000` в примерах прошлых разделов — исторический (когда app публиковал порт); снаружи вместо него используйте `http://localhost:8080`.
+
+`monitoring/prometheus.yml` смонтирован файлом. Если конфиг менялся, одного `docker compose up -d` недостаточно: контейнер сохраняет старый inode и продолжает
 работать со старым конфигом. После синхронизации пересоздайте Prometheus:
 
 ```bash
@@ -54,16 +58,12 @@ docker compose --profile monitoring up -d --force-recreate prometheus
 docker compose --profile scale --profile monitoring up -d
 ```
 
-Свежий volume инициализируется `init.sql` и `scripts/dialog_schema.sql` автоматически.
-Стек работает на PostgreSQL 17 (образ Citus 14.2). Для чистой инициализации Citus
-удалите только его volume (см. [раздел «Обновление с прошлых стендов»](#обновление-с-прошлых-стендов)).
+Свежий volume инициализируется `init.sql` и `scripts/dialog_schema.sql` автоматически. Стек работает на PostgreSQL 17 (образ Citus 14.2). Для чистой инициализации Citus удалите только его volume (см. [раздел «Обновление с прошлых стендов»](#обновление-с-прошлых-стендов)).
 
 ### Обновление с прошлых стендов
 
-Стек прошлой версии запускал одиночный сервис `tarantool` (контейнер
-`social_tarantool`, порт 3301). В новом compose порт 3301 публикует `tarantool-1`,
-поэтому оставшийся orphan-контейнер займёт порт и `up` упадёт с
-`Bind for 0.0.0.0:3301 failed`. Перед обновлением остановите и удалите контейнеры
+Стек прошлой версии запускал одиночный сервис `tarantool` (контейнер `social_tarantool`, порт 3301). В новом compose порт 3301 публикует `tarantool-1`,
+поэтому оставшийся orphan-контейнер займёт порт и `up` упадёт с `Bind for 0.0.0.0:3301 failed`. Перед обновлением остановите и удалите контейнеры
 прошлого стека:
 
 ```bash
@@ -71,20 +71,15 @@ docker compose down --remove-orphans
 docker compose up -d --build --remove-orphans
 ```
 
-Если удалять весь стек не хочется, достаточно убрать старый контейнер:
-`docker rm -f social_tarantool`.
+Если удалять весь стек не хочется, достаточно убрать старый контейнер: `docker rm -f social_tarantool`.
 
-Данные одиночного узла в шардированный стек не мигрируются: старый volume
-`social_tarantool_data` можно удалить (`docker volume rm social_tarantool_data`),
+Данные одиночного узла в шардированный стек не мигрируются: старый volume `social_tarantool_data` можно удалить (`docker volume rm social_tarantool_data`),
 новые узлы создадут `social_tarantool_data_1`/`social_tarantool_data_2` с пустыми space'ами.
 
-При синхронизации файлов по scp на хосте может остаться старый дашборд
-`monitoring/grafana/dashboards/in-memory.json` (в репозитории он переименован в
-`chat-service.json`). Удалите или переименуйте его на хосте, иначе Grafana
-подхватит устаревший дашборд.
+При синхронизации файлов по scp на хосте может остаться старый дашборд `monitoring/grafana/dashboards/in-memory.json` (в репозитории он переименован в
+`chat-service.json`). Удалите или переименуйте его на хосте, иначе Grafana подхватит устаревший дашборд.
 
-После изменения `monitoring/prometheus.yml` пересоздайте Prometheus — контейнер
-держит старый inode файла:
+После изменения `monitoring/prometheus.yml` пересоздайте Prometheus — контейнер держит старый inode файла:
 
 ```bash
 docker compose --profile monitoring up -d --force-recreate prometheus
@@ -99,9 +94,7 @@ docker compose -f docker-compose.replication.yml up -d
 - мастер `social_master:5432`;
 - реплики `social_replica1:5433` (`replica_a`) и `social_replica2:5434` (`replica_b`).
 
-В кластерных compose-файлах включены `POSTGRES_HOST_AUTH_METHOD: trust` и trust-доступ
-для роли `replicator`. Для лабораторной это осознанное упрощение; в реальном окружении
-нужны SCRAM и отдельный `pg_hba`.
+В кластерных compose-файлах включены `POSTGRES_HOST_AUTH_METHOD: trust` и trust-доступ для роли `replicator`. Для лабораторной это осознанное упрощение; в реальном окружении нужны SCRAM и отдельный `pg_hba`.
 
 ### Зависимости и локальный запуск
 
@@ -118,14 +111,16 @@ python main.py
 DB_HOST='localhost' REPLICA_URLS='localhost:5433,localhost:5434' venv/Scripts/python.exe main.py
 ```
 
+## Тестирование через Postman
+
+1. Импортируйте файл `postman_collection.json` в Postman.
+2. Выполните запрос **"1. Register User"** — он создаст анкету.
+3. Выполните запрос **"2. Login"**. Скрипт в Postman сохранит полученный токен в переменные коллекции.
+4. Выполните запрос **"3. Get User by ID"**, чтобы посмотреть анкету. Bearer-токен подставится в заголовки автоматически.
+
 ## ДЗ «Лента постов от друзей» (кэширование)
 
-Лента друзей — последние 1000 постов, новые сверху — собирается и хранится в Redis, а
-читается из кэша. При создании поста он сразу расходится по лентам друзей (fan-out).
-Кэш инвалидируется на все события: создание, обновление и удаление поста, добавление и
-удаление друга. Если ключа ленты нет, она перестраивается из БД лениво; кроме того, есть
-скрипт для явной перестройки. Подробности и замеры — в
-[отчёте](docs/reports/report_feed.md).
+Лента друзей — последние 1000 постов, новые сверху — собирается и хранится в Redis, а читается из кэша. При создании поста он сразу расходится по лентам друзей (fan-out). Кэш инвалидируется на все события: создание, обновление и удаление поста, добавление и удаление друга. Если ключа ленты нет, она перестраивается из БД лениво; кроме того, есть скрипт для явной перестройки. Подробности и замеры — в [отчёте](docs/reports/report_feed.md).
 
 Служебные скрипты выполняются внутри контейнера приложения:
 
@@ -141,7 +136,7 @@ docker compose exec app python scripts/rebuild_feeds.py [--user-id N]
 docker compose exec app python scripts/measure_feed.py --requests 200
 ```
 
-Эндпоинты (Bearer JWT, Swagger UI: `http://localhost:8000/docs`):
+Эндпоинты (Bearer JWT, Swagger UI: `http://localhost:8080/docs`):
 
 - `PUT /friend/add/{user_id}` (алиас `/friend/set/{user_id}`)
 - `PUT /friend/delete/{user_id}`
@@ -151,43 +146,33 @@ docker compose exec app python scripts/measure_feed.py --requests 200
 - `GET /post/get/{id}`
 - `GET /post/feed?offset=0&limit=10`
 
-`init.sql` создаёт таблицы `friends` и `posts` только на свежем volume. Если база осталась
-от предыдущих ДЗ, примените идемпотентную миграцию:
+`init.sql` создаёт таблицы `friends` и `posts` только на свежем volume. Если база осталась от предыдущих ДЗ, примените идемпотентную миграцию:
 
 ```bash
 docker compose exec -T coordinator psql -U postgres -d social_network < scripts/feed_schema.sql
 ```
 
-Redis работает без persistence: после рестарта контейнера кэш пустой, и ленты
-перестраиваются из БД лениво или скриптом `rebuild_feeds.py`.
+Redis работает без persistence: после рестарта контейнера кэш пустой, и ленты перестраиваются из БД лениво или скриптом `rebuild_feeds.py`.
 
-При запуске вне Docker (`python main.py`) PostgreSQL и Redis должны быть доступны на
-`localhost:5432` и `redis://localhost:6379/0`; адреса переопределяются переменными
-окружения `DB_HOST` и `REDIS_URL`.
+При запуске вне Docker (`python main.py`) PostgreSQL и Redis должны быть доступны на `localhost:5432` и `redis://localhost:6379/0`; адреса переопределяются переменными окружения `DB_HOST` и `REDIS_URL`.
 
 ## ДЗ «Масштабируемая подсистема диалогов» (Шардирование)
 
-Личные сообщения хранятся в распределённой таблице `messages` на кластере Citus
-(координатор + 2 воркера, 8 шардов по ключу `dialog_id` — отсортированной паре
-пользователей). Запись и чтение диалога — single-shard запросы, третий воркер
-(`profile: scale`) позволяет показать решардинг без даунтайма под нагрузкой. Отчёт с
-таблицами, графиками и скриншотами Grafana:
+Личные сообщения хранятся в распределённой таблице `messages` на кластере Citus (координатор + 2 воркера, 8 шардов по ключу `dialog_id` — отсортированной паре
+пользователей). Запись и чтение диалога — single-shard запросы, третий воркер (`profile: scale`) позволяет показать решардинг без даунтайма под нагрузкой. Отчёт с таблицами, графиками и скриншотами Grafana:
 [docs/reports/report_dialog.md](docs/reports/report_dialog.md).
 
-Стенд входит в основной compose, отдельный запуск не нужен. Свежий volume
-инициализируется `init.sql` и `scripts/dialog_schema.sql` автоматически. Для
+Стенд входит в основной compose, отдельный запуск не нужен. Свежий volume инициализируется `init.sql` и `scripts/dialog_schema.sql` автоматически. Для
 существующего volume идемпотентная схема применяется вручную:
 
 ```bash
 docker compose exec -T coordinator psql -U postgres -d social_network < scripts/dialog_schema.sql
 ```
 
-Эндпоинты (Bearer JWT; Swagger UI: `http://localhost:8000/docs`):
+Эндпоинты (Bearer JWT; Swagger UI: `http://localhost:8080/docs`):
 
-- `POST /dialog/{user_id}/send`, body `{"text": "..."}` — отправить сообщение; 400 — самому
-  себе, 404 — получатель не найден.
-- `GET /dialog/{user_id}/list` — диалог с пользователем, хронологически: массив
-  `{"from": str, "to": str, "text": str}`; пустой диалог — `[]`.
+- `POST /dialog/{user_id}/send`, body `{"text": "..."}` — отправить сообщение; 400 — самому себе, 404 — получатель не найден.
+- `GET /dialog/{user_id}/list` — диалог с пользователем, хронологически: массив `{"from": str, "to": str, "text": str}`; пустой диалог — `[]`.
 
 Тесты запускаются внутри контейнера `app` (там смонтированы `tests/`):
 
@@ -221,28 +206,15 @@ docker compose exec app \
   --lady-json scripts/data/lady_gaga.json --outdir scripts/data/img/
 ```
 
-Мониторинг: Prometheus — `http://localhost:9090`, Grafana — `http://localhost:3000`
-(вход `admin/admin`), дашборд `Citus cluster`. Prometheus и Grafana поднимаются профилем
-`monitoring`. Цель `exporter-worker3` появляется только с профилем `scale`; до этого она
-ожидаемо `down`.
+Мониторинг: Prometheus — `http://localhost:9090`, Grafana — `http://localhost:3000` (вход `admin/admin`), дашборд `Citus cluster`. Prometheus и Grafana поднимаются профилем `monitoring`. Цель `exporter-worker3` появляется только с профилем `scale`; до этого она ожидаемо `down`.
 
-`POSTGRES_HOST_AUTH_METHOD: trust`, пароли `postgres/postgres` и `admin/admin` у Grafana —
-осознанные лабораторные упрощения, как и в replication-стеке; в реальном окружении нужны
-SCRAM и секреты. У всех узлов включён `wal_level=logical` — обязательное условие
-онлайн-переноса шардов rebalancer'ом.
+`POSTGRES_HOST_AUTH_METHOD: trust`, пароли `postgres/postgres` и `admin/admin` у Grafana — осознанные лабораторные упрощения, как и в replication-стеке; в реальном окружении нужны SCRAM и секреты. У всех узлов включён `wal_level=logical` — обязательное условие онлайн-переноса шардов rebalancer'ом.
 
 ## ДЗ «Онлайн-обновление ленты» (WebSocket + RabbitMQ)
 
-Пост больше не рассылается по лентам в обработчике запроса. `POST /post/create` сохраняет
-его в PostgreSQL и публикует событие в RabbitMQ; отдельный воркер материализует ленты
-друзей, а отдельный WebSocket-сервис доставляет уведомления подписчикам канала
-`/post/feed/posted`. Формат сообщения — по `asyncapi.json` Otus:
-`{postId, postText, author_user_id}`, авторизация — Bearer JWT от `/login`.
+Пост больше не рассылается по лентам в обработчике запроса. `POST /post/create` сохраняет его в PostgreSQL и публикует событие в RabbitMQ; отдельный воркер материализует ленты друзей, а отдельный WebSocket-сервис доставляет уведомления подписчикам канала `/post/feed/posted`. Формат сообщения — по `asyncapi.json` Otus: `{postId, postText, author_user_id}`, авторизация — Bearer JWT от `/login`.
 
-Событие получают только друзья автора: topic-обменник `ws.events`, routing key
-`post.<user_id>`, отдельная очередь на каждое соединение. Если у автора больше 500 друзей,
-fan-out режется на чанки по 100 и разбирается несколькими воркерами параллельно. Когда
-RabbitMQ недоступен, API переходит на прежний синхронный fan-out, а не отвечает ошибкой.
+Событие получают только друзья автора: topic-обменник `ws.events`, routing key `post.<user_id>`, отдельная очередь на каждое соединение. Если у автора больше 500 друзей, fan-out режется на чанки по 100 и разбирается несколькими воркерами параллельно. Когда RabbitMQ недоступен, API переходит на прежний синхронный fan-out, а не отвечает ошибкой.
 
 ```bash
 # масштабирование WS-сервиса и воркеров
@@ -251,14 +223,14 @@ docker compose up -d --scale ws=3 --scale worker=4
 
 При подключении к WebSocket передайте токен в заголовке handshake:
 
-```
+```text
 Authorization: Bearer <access_token>
 ```
 
-Скрипты запускаются внутри контейнера `app`; их дефолты рассчитаны на имена сервисов
-compose (`API_URL=http://localhost:8000`, `WS_URL=ws://ws:8000/post/feed/posted`). Вне
-Docker задайте их явно: `API_URL=http://localhost:8000` и
-`WS_URL=ws://localhost:8001/post/feed/posted`.
+Скрипты запускаются внутри контейнера `app`; их дефолты рассчитаны на это
+окружение: `API_URL=http://localhost:8000` — сам app, `WS_URL=ws://ws:8000/post/feed/posted` —
+сервис `ws` в compose-сети. При запуске вне Docker задайте адреса явно:
+`API_URL=http://localhost:8000` и `WS_URL=ws://localhost:8001/post/feed/posted`.
 
 ```bash
 # сквозная проверка доставки: B/C получают событие, D — нет; две вкладки;
@@ -287,8 +259,7 @@ docker compose exec app python scripts/plot_online_feed.py \
   --outdir scripts/data/img/
 ```
 
-Проверка fallback: остановите брокер, запустите `verify_ws.py --expect-fallback`, затем
-верните брокер. Пост создаётся, лента обновляется синхронно.
+Проверка fallback: остановите брокер, запустите `verify_ws.py --expect-fallback`, затем верните брокер. Пост создаётся, лента обновляется синхронно.
 
 ```bash
 docker compose stop rabbitmq
@@ -296,26 +267,15 @@ docker compose exec app python scripts/verify_ws.py --expect-fallback
 docker compose start rabbitmq
 ```
 
-Лабораторные упрощения, как и в прошлых ДЗ: креды RabbitMQ `social/social` и Grafana
-`admin/admin` заданы в compose. Если после первого запуска на новом хосте Grafana пишет
-`permission denied` при чтении провижининга, выдайте доступ к каталогам:
-`chmod -R a+rX monitoring`.
+Лабораторные упрощения, как и в прошлых ДЗ: креды RabbitMQ `social/social` и Grafana `admin/admin` заданы в compose. Если после первого запуска на новом хосте Grafana пишет `permission denied` при чтении провижининга, выдайте доступ к каталогам: `chmod -R a+rX monitoring`.
 
-Отчёт с замерами, графиками и описанием масштабирования RabbitMQ:
-[docs/reports/report_online_feed.md](docs/reports/report_online_feed.md).
+Отчёт с замерами, графиками и описанием масштабирования RabbitMQ: [docs/reports/report_online_feed.md](docs/reports/report_online_feed.md).
 
 ## ДЗ «Применение In-Memory СУБД» (Tarantool)
 
-Модуль диалогов перенесён в Tarantool: сообщения лежат в memtx-space `messages` с WAL, а
-вся логика диалога — в Lua: канонический ключ пары, запрет отправки самому себе, порядок
-и выборка. Процедуры: `dialog_send`, `dialog_list`, `dialog_import`, `dialog_count`,
-`dialog_has`. Python вызывает только их через коннектор, прямых запросов в space'ы нет.
-Узлы Tarantool (`tarantool-1` :3301, `tarantool-2` :3302) входят в общий стек; сервис
-`chat` стартует только после их healthcheck.
+Модуль диалогов перенесён в Tarantool: сообщения лежат в memtx-space `messages` с WAL, а вся логика диалога — в Lua: канонический ключ пары, запрет отправки самому себе, порядок и выборка. Процедуры: `dialog_send`, `dialog_list`, `dialog_import`, `dialog_count`, `dialog_has`. Python вызывает только их через коннектор, прямых запросов в space'ы нет. Узлы Tarantool (`tarantool-1` :3301, `tarantool-2` :3302) входят в общий стек; сервис `chat` стартует только после их healthcheck.
 
-По умолчанию диалоги работают через Tarantool. Для сравнения оставлен прежний SQL-путь к
-Citus — переменная `DIALOGS_BACKEND` теперь у сервиса `chat` (команды ниже). Прямых
-обращений к Tarantool из `app` больше нет: старый API `/dialog/*` проксирует в `chat`.
+По умолчанию диалоги работают через Tarantool. Для сравнения оставлен прежний SQL-путь к Citus — переменная `DIALOGS_BACKEND` теперь у сервиса `chat` (команды ниже). Прямых обращений к Tarantool из `app` больше нет: старый API `/dialog/*` проксирует в `chat`.
 
 Проверки:
 
@@ -345,14 +305,11 @@ docker compose exec -T tarantool-2 sh -c "unset TT_APP_NAME TT_INSTANCE_NAME; ho
 docker compose exec chat python scripts/migrate_dialogs.py
 ```
 
-Запускать миграцию нужно до первого v1-трафика: скрипт проверяет, что все
-target-узлы пусты, и при непустом хранилище отказывается работать (exit code 1).
-После появления сообщений в чате id, выданные узлами, могут пересечься с
-импортируемыми из Citus в том же диалоге; осознанный повторный запуск возможен
+Запускать миграцию нужно до первого v1-трафика: скрипт проверяет, что все target-узлы пусты, и при непустом хранилище отказывается работать (exit code 1).
+После появления сообщений в чате id, выданные узлами, могут пересечься с импортируемыми из Citus в том же диалоге; осознанный повторный запуск возможен
 только с флагом `--allow-nonempty` (строки заменяются по id).
 
-Замеры «до/после»: сначала baseline на Citus, затем Tarantool. Для честного сравнения
-хранилища должны быть пустыми (очистка — ниже).
+Замеры «до/после»: сначала baseline на Citus, затем Tarantool. Для честного сравнения хранилища должны быть пустыми (очистка — ниже).
 
 ```bash
 # baseline: SQL/Citus (бэкенд переключается у сервиса chat)
@@ -375,8 +332,7 @@ docker compose exec app python scripts/plot_in_memory.py \
   --outdir scripts/data/img/
 ```
 
-Очистка перед прогоном: SQL-историю убирает `TRUNCATE messages` на координаторе,
-Tarantool — пересоздание volume.
+Очистка перед прогоном: SQL-историю убирает `TRUNCATE messages` на координаторе, Tarantool — пересоздание volume.
 
 ```bash
 docker compose exec -T coordinator psql -U postgres -d social_network -c 'TRUNCATE messages;'
@@ -386,27 +342,19 @@ docker volume rm social_tarantool_data_1 social_tarantool_data_2
 docker compose up -d tarantool-1 tarantool-2
 ```
 
-`chat` зависит от healthcheck обоих узлов Tarantool даже при
-`DIALOGS_BACKEND=postgres` — так устроен единый стенд. Сырые CSV/JSON замеров
-генерируются в `scripts/data/` (каталог в `.gitignore`); копия использованных в отчёте
-файлов лежит в `docs/reports/data/`.
+`chat` зависит от healthcheck обоих узлов Tarantool даже при `DIALOGS_BACKEND=postgres` — так устроен единый стенд. Сырые CSV/JSON замеров
+генерируются в `scripts/data/` (каталог в `.gitignore`); копия использованных в отчёте файлов лежит в `docs/reports/data/`.
 
-Дашборд `Chat service` в Grafana показывает RPS, p95 и ошибки по операциям и бэкенду.
-Методика, цифры и ограничения — в
+Дашборд `Chat service` в Grafana показывает RPS, p95 и ошибки по операциям и бэкенду. Методика, цифры и ограничения — в
 [отчёте](docs/reports/report_in_memory.md).
 
 ## ДЗ «Разделение монолита на сервисы»
 
-Домен диалогов вынесен из монолита в отдельный сервис `chat` (FastAPI). Монолит
-остаётся владельцем пользователей, друзей, постов и ленты, а его старые эндпоинты
-`/dialog/*` работают как раньше и проксируют запросы в чат-сервис. Новые клиенты ходят
-напрямую в версионированный API v1; монолит в их запросах не участвует. Сообщения
-хранятся в двух узлах Tarantool: диалог целиком живёт на одном узле, узел выбирается
-по `md5(dialog_id) % 2`.
+Домен диалогов вынесен из монолита в отдельный сервис `chat` (FastAPI). Монолит остаётся владельцем пользователей, друзей, постов и ленты, а его старые эндпоинты `/dialog/*` работают как раньше и проксируют запросы в чат-сервис. Новые клиенты ходят напрямую в версионированный API v1; монолит в их запросах не участвует. Сообщения хранятся в двух узлах Tarantool: диалог целиком живёт на одном узле, узел выбирается по `md5(dialog_id) % 2`.
 
 | Сервис | Адрес (локально) | Назначение |
 | --- | --- | --- |
-| app | http://localhost:8000 | монолит: users/friends/posts/feed; старый API `/dialog/*` — фасад |
+| app | http://localhost:8080 (через nginx); внутри сети `app:8000` | монолит: users/friends/posts/feed; старый API `/dialog/*` — фасад |
 | chat | http://localhost:8100 | чат-сервис, v1 API; Swagger UI `/docs` |
 | tarantool-1 | localhost:3301 | первый шард хранилища сообщений |
 | tarantool-2 | localhost:3302 | второй шард хранилища сообщений |
@@ -423,9 +371,7 @@ docker compose --profile monitoring up -d --build
 
 ### API v1
 
-Авторизация — `Authorization: Bearer <jwt>` от `/login` монолита: чат-сервис проверяет
-тот же токен общим секретом `JWT_SECRET`. `user_id` в пути — собеседник; текущий
-пользователь берётся из claim `uid`.
+Авторизация — `Authorization: Bearer <jwt>` от `/login` монолита: чат-сервис проверяет тот же токен общим секретом `JWT_SECRET`. `user_id` в пути — собеседник; текущий пользователь берётся из claim `uid`.
 
 | Метод | Путь | Назначение |
 | --- | --- | --- |
@@ -434,17 +380,15 @@ docker compose --profile monitoring up -d --build
 
 `limit` — 1..200, по умолчанию 50; `before_id` — строго меньший `id`; ответ —
 `{"messages": [{"id", "from", "to", "text", "created_at"}], "has_more": bool}`.
-Коды: 400 — себе, 401 — нет/битый токен, 404 — получатель не найден, 503 — хранилище
-недоступно. `id` уникален в пределах диалога (ключ — `(dialog_id, id)`), курсор всегда
-используется в URL конкретного диалога.
+Коды: 400 — себе, 401 — нет/битый токен, 404 — получатель не найден, 503 — хранилище недоступно. `id` уникален в пределах диалога (ключ — `(dialog_id, id)`), курсор всегда используется в URL конкретного диалога.
 
 ```bash
 # 1. Регистрация и логин — в монолите: пользователями владеет app
-curl -s -X POST http://localhost:8000/user/register \
+curl -s -X POST http://localhost:8080/user/register \
   -H 'Content-Type: application/json' \
   -d '{"username":"alice","password":"testpass123","first_name":"Alice","last_name":"Chat","birth_date":"1990-01-01","gender":"female"}'
 
-TOKEN=$(curl -s -X POST http://localhost:8000/login \
+TOKEN=$(curl -s -X POST http://localhost:8080/login \
   -d 'username=alice&password=testpass123' | python -c \
   "import sys, json; print(json.load(sys.stdin)['access_token'])")
 
@@ -464,13 +408,11 @@ curl -s "http://localhost:8100/v1/dialogs/2/messages?limit=50&before_id=100" \
 
 ### X-Request-Id
 
-Оба сервиса читают входящий `X-Request-Id` (или генерируют UUID), возвращают его в
-ответе и пишут в лог. Фасад передаёт тот же id в чат-сервис, поэтому в логах `app` и
-`chat` — одна цепочка:
+Оба сервиса читают входящий `X-Request-Id` (или генерируют UUID), возвращают его в ответе и пишут в лог. Фасад передаёт тот же id в чат-сервис, поэтому в логах `app` и `chat` — одна цепочка:
 
 ```bash
 curl -si -H "Authorization: Bearer $TOKEN" -H 'X-Request-Id: demo-12345' \
-  http://localhost:8000/dialog/2/list | grep -i x-request-id
+  http://localhost:8080/dialog/2/list | grep -i x-request-id
 docker compose logs --no-log-prefix app chat | grep demo-12345
 ```
 
@@ -485,8 +427,7 @@ docker compose logs --no-log-prefix app chat | grep demo-12345
 | `POST /dialog/{user_id}/send` | 200 `{"message": "Сообщение отправлено"}`; 400 — себе, 404 — нет получателя, 401/503 — как раньше |
 | `GET /dialog/{user_id}/list` | массив `{"from", "to", "text"}` хронологически; пустой диалог — `[]` |
 
-Фасад сам листает v1 страницами по 200 сообщений, реверсит порядок и убирает
-`id`/`created_at`, поэтому старый клиент не видит разницы. Сообщение, отправленное
+Фасад сам листает v1 страницами по 200 сообщений, реверсит порядок и убирает `id`/`created_at`, поэтому старый клиент не видит разницы. Сообщение, отправленное
 старым API, видно в v1, и наоборот.
 
 ### Проверки
@@ -518,9 +459,7 @@ docker compose up -d chat
 
 ### Масштабирование и нагрузка
 
-`chat` не хранит состояние: JWT проверяется локально, маршрут диалога вычисляется из
-`dialog_id`, поэтому реплики равноправны. Нагрузка — `scripts/chat_load.py` (send+list
-через v1, per-second CSV), запускается из контейнера `app` на внутренние имена реплик:
+`chat` не хранит состояние: JWT проверяется локально, маршрут диалога вычисляется из `dialog_id`, поэтому реплики равноправны. Нагрузка — `scripts/chat_load.py` (send+list через v1, per-second CSV), запускается из контейнера `app` на внутренние имена реплик:
 
 ```bash
 docker compose up -d --scale chat=2
@@ -531,21 +470,133 @@ docker compose exec -T app python scripts/chat_load.py --seconds 30 --pairs 4 \
 docker compose up -d --scale chat=1
 ```
 
-CSV-колонки те же, что у `dialog_load.py`, — графики строятся теми же скриптами.
-Prometheus подхватывает реплики через DNS-дискавери job `chat`; дашборд Grafana —
-«Chat service».
+CSV-колонки те же, что у `dialog_load.py`, — графики строятся теми же скриптами. Prometheus подхватывает реплики через DNS-дискавери job `chat`; дашборд Grafana — «Chat service».
 
-В стенде чат-сервис читает `users` из Citus лабораторными кредами `postgres/postgres`;
-для продакшена нужна отдельная read-only роль или сервис пользователей. Миграция
-истории из Citus (`migrate_dialogs.py`) должна выполняться до первого v1-трафика — см.
-раздел «Применение In-Memory СУБД».
+В стенде чат-сервис читает `users` из Citus лабораторными кредами `postgres/postgres`; для продакшена нужна отдельная read-only роль или сервис пользователей. Миграция истории из Citus (`migrate_dialogs.py`) должна выполняться до первого v1-трафика — см. раздел «Применение In-Memory СУБД».
 
-Методика, таблицы замеров, распределение по шардам и оговорки — в
-[отчёте](docs/reports/report_services.md).
+Методика, таблицы замеров, распределение по шардам и оговорки — в [отчёте](docs/reports/report_services.md).
 
-## Тестирование через Postman
+## ДЗ «Отказоустойчивость приложений» (HAProxy + Nginx)
 
-1. Импортируйте файл `postman_collection.json` в Postman.
-2. Выполните запрос **"1. Register User"** — он создаст анкету.
-3. Выполните запрос **"2. Login"**. Скрипт в Postman сохранит полученный токен в переменные коллекции.
-4. Выполните запрос **"3. Get User by ID"**, чтобы посмотреть анкету. Bearer-токен подставится в заголовки автоматически.
+У координатора Citus появились два потоковых стендбая `coordinator-replica-1/2`, перед ними стоит HAProxy, а монолит `app` масштабируется и работает за Nginx.
+Под нагрузкой убиваются реплика координатора и один инстанс приложения: клиент с повторами продолжает получать ответы, HAProxy и Nginx логируют переключения,
+репликация догоняет записанное. Конфиги, логи и цифры — в [отчёте](docs/reports/report_fault_tolerance.md).
+
+### Сервисы
+
+| Сервис | Адрес | Роль |
+| --- | --- | --- |
+| nginx | http://localhost:8080 | единая точка входа в API: round-robin по инстансам `app`, retry, `X-Upstream` |
+| app | `app:8000` внутри сети, портов наружу нет | монолит; при `--scale app=N` доступен только через nginx |
+| haproxy | stats http://localhost:8404/stats; внутри сети `haproxy:5432` (rw) и `haproxy:5433` (ro) | единая точка входа в БД: запись в координатор, чтение с реплик |
+| coordinator-replica-1/2 | внутри сети `coordinator-replica-1/2:5432` | потоковые стендбаи координатора, только чтение |
+| coordinator | localhost:5432 | мастер Citus; в него пишет HAProxy `:5432` |
+
+### Запуск
+
+На свежем volume должно хватить одной команды. Это ожидание: отдельно свежий volume не проверялся, проверен только существующий.
+
+```bash
+docker compose up -d --build --remove-orphans
+```
+
+Если volume координатора уже существовал до этого ДЗ, init-скрипты на нём не выполняются: роль `replicator` и правило `pg_hba` нужно добавить разово двумя
+командами **до** полного запуска стека (иначе реплики не смогут сделать `pg_basebackup`). На свежем volume это должен делать `scripts/coordinator_replication.sql` автоматически — тогда порядок не важен.
+
+```bash
+# существующий volume: разовая настройка репликации
+docker compose up -d coordinator
+docker compose exec -T coordinator psql -U postgres -d social_network \
+  -c "CREATE ROLE replicator WITH LOGIN REPLICATION PASSWORD 'replicator';"
+docker compose exec -T coordinator sh -c \
+  'echo "host replication replicator 0.0.0.0/0 trust" >> /var/lib/postgresql/data/pg_hba.conf && psql -U postgres -d social_network -c "SELECT pg_reload_conf();"'
+
+# после настройки (или сразу на свежем volume); --remove-orphans — при
+# обновлении существующего стенда, чтобы убрать контейнеры прошлой версии
+docker compose up -d --build --remove-orphans
+```
+
+Три инстанса приложения:
+
+```bash
+docker compose up -d --scale app=3 app
+```
+
+`app` не публикует порты, поэтому инстансы не конфликтуют за порт `8000`. Nginx видит новые инстансы через `resolver 127.0.0.11` и `server app:8000 resolve`
+— рестарт Nginx не нужен.
+
+Бюджет соединений с БД: у `app` выставлен `DB_POOL_MAX=8` на пул (мастер и реплики — два пула). Три инстанса дают 2 × 8 × 3 = 48 соединений, вместе с
+chat/worker — около 88 при `max_connections=100`. При дефолте 20 на пул только `app` занял бы 120 соединений и переполнил PostgreSQL.
+
+### Проверка
+
+```bash
+# обе реплики в streaming/async
+docker compose exec -T coordinator psql -U postgres -d social_network \
+  -c "SELECT application_name, state, sync_state FROM pg_stat_replication;"
+
+# реплика в recovery и читает локальную таблицу users
+docker compose exec -T coordinator-replica-1 psql -U postgres -d social_network \
+  -c "SELECT pg_is_in_recovery(), (SELECT count(*) FROM users) AS users;"
+
+# HAProxy: pg_master/coordinator и обе реплики UP, coordinator в pg_replicas — backup
+curl -s http://localhost:8404/stats
+
+# Nginx: заголовок X-Upstream показывает фактический инстанс; при scale — три адреса
+for i in $(seq 1 6); do
+  curl -sD - -o /dev/null http://localhost:8080/docs | grep -i '^x-upstream'
+done
+```
+
+`docker compose exec app ...` при `--scale app=3` требует выбрать контейнер:
+Compose отвечает ошибкой, если у сервиса несколько реплик. Используйте
+`--index`:
+
+```bash
+# один инстанс (штатный режим)
+docker compose exec -T app python -m pytest tests/ -v
+
+# три инстанса: выбрать первый
+docker compose exec -T --index 1 app python -m pytest tests/ -v
+```
+
+### Эксперимент
+
+Нагрузка идёт через Nginx. За 90 секунд 8 потоков шлют смесь `GET /user/get`, `GET /user/search`, `POST /perf/write`; каждый ~50-й запрос — `POST /login`
+одной из подготовленных учёток (form-data). Клиент повторяет GET, `/login` и диагностическую запись `/perf/write` до `--retries` раз; при подготовке учёток
+повторяется и `POST /user/register`, а ответ 400 «already registered» считается успехом — запись уже прошла.
+
+`errors_raw` — сбои до повторов, `errors` — после (exit code 0 только при `errors == 0`). Повтор `/perf/write` — at-least-once, дубли строк `write_test`
+допустимы.
+
+```bash
+# терминал 1: нагрузка (one-off контейнер, портов не публикует)
+docker compose run -d --rm --name ft-load -e PYTHONUNBUFFERED=1 app \
+  python scripts/ft_load.py --base-url http://nginx --seconds 90 \
+  --threads 8 --retries 5 --out scripts/data/ft_run.csv
+docker logs -f ft-load
+
+# терминал 2: аварии по таймлайну T+15 / T+30 / T+45 / T+60
+docker kill -s KILL social_coord_replica1   # T+15: реплика
+docker compose start coordinator-replica-1  # T+30: вернуть реплику
+docker kill -s KILL social-app-2            # T+45: инстанс app
+docker compose up -d --scale app=3 app      # T+60: вернуть третий инстанс
+```
+
+`docker kill -s KILL` доставляет SIGKILL снаружи контейнера. `kill -9 1` изнутри не работает: SIGKILL для PID 1 в его PID-namespace игнорируется.
+
+Логи переключений и итоги:
+
+```bash
+# HAProxy пишет событие дважды: raw-строкой и через WARNING (syslog)
+docker compose logs haproxy | grep -E 'is (DOWN|UP)'
+# только композитные строки (внутренние ретраи Nginx), не все запросы
+docker compose logs nginx | grep -E 'ust=[0-9]+, '
+docker compose exec -T coordinator psql -U postgres -d social_network \
+  -c "SELECT count(*), max(id) FROM write_test;"
+```
+
+Вернуть штатный масштаб: `docker compose up -d --scale app=1 app`.
+
+Лабораторные упрощения: HAProxy 2.9 уже EOL (в проде — LTS-ветка), stats `:8404` открыт без авторизации, а `X-Upstream` раскрывает внутренние адреса
+инстансов. В проде stats закрывают авторизацией или сетью, заголовок убирают.

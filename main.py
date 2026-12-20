@@ -148,13 +148,18 @@ def prometheus_metrics():
 @app.post("/login")
 def login(form_data: OAuth2PasswordRequestForm = Depends()):
     conn = get_db_connection()
-    cursor = conn.cursor()
-    
-    # Параметризованный запрос
-    cursor.execute("SELECT id, password_hash FROM users WHERE username = %s", (form_data.username,))
-    db_user = cursor.fetchone()
-    cursor.close()
-    put_db_connection(conn)
+    cursor = None
+    # try/finally: при обрыве соединения курсор и соединение всё равно
+    # возвращаются пулу, иначе пул исчерпывается после серии ошибок.
+    try:
+        cursor = conn.cursor()
+        # Параметризованный запрос
+        cursor.execute("SELECT id, password_hash FROM users WHERE username = %s", (form_data.username,))
+        db_user = cursor.fetchone()
+    finally:
+        if cursor is not None:
+            cursor.close()
+        put_db_connection(conn)
     
     if not db_user or not verify_password(form_data.password, db_user['password_hash']):
         raise HTTPException(
@@ -169,17 +174,20 @@ def login(form_data: OAuth2PasswordRequestForm = Depends()):
 @app.get("/user/get/{user_id}", response_model=UserResponse)
 def get_user(user_id: int, current_user: str = Depends(get_current_user)):
     conn = get_db_connection("replica")
-    cursor = conn.cursor()
-    
-    # Параметризованный запрос, не возвращаем пароль
-    query = """
-        SELECT id, first_name, last_name, birth_date::text, gender, interests, city 
-        FROM users WHERE id = %s
-    """
-    cursor.execute(query, (user_id,))
-    user = cursor.fetchone()
-    cursor.close()
-    put_db_connection(conn)
+    cursor = None
+    try:
+        cursor = conn.cursor()
+        # Параметризованный запрос, не возвращаем пароль
+        query = """
+            SELECT id, first_name, last_name, birth_date::text, gender, interests, city
+            FROM users WHERE id = %s
+        """
+        cursor.execute(query, (user_id,))
+        user = cursor.fetchone()
+    finally:
+        if cursor is not None:
+            cursor.close()
+        put_db_connection(conn)
     
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
@@ -201,19 +209,23 @@ def search_users(
     приложения, сам пользовательский ввод в SQL не попадает.
     """
     conn = get_db_connection("replica")
-    cursor = conn.cursor()
+    cursor = None
 
-    query = """
-        SELECT id, first_name, last_name, birth_date::text, gender, interests, city
-        FROM users
-        WHERE first_name LIKE %s AND last_name LIKE %s
-        ORDER BY id
-        LIMIT %s
-    """
-    cursor.execute(query, (first_name + "%", last_name + "%", limit))
-    rows = cursor.fetchall()
-    cursor.close()
-    put_db_connection(conn)
+    try:
+        cursor = conn.cursor()
+        query = """
+            SELECT id, first_name, last_name, birth_date::text, gender, interests, city
+            FROM users
+            WHERE first_name LIKE %s AND last_name LIKE %s
+            ORDER BY id
+            LIMIT %s
+        """
+        cursor.execute(query, (first_name + "%", last_name + "%", limit))
+        rows = cursor.fetchall()
+    finally:
+        if cursor is not None:
+            cursor.close()
+        put_db_connection(conn)
 
     return [
         UserResponse(
